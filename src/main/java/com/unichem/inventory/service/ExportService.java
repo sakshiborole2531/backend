@@ -9,13 +9,15 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.stream.Collectors;
 
 import static com.unichem.inventory.domain.Constants.*;
 
-/** Excel exports: inventory register with calculated fields, management report, action register, templates. */
+/** Excel & CSV exports: inventory register with calculated fields, management report, action register, templates. */
 @Service
 @RequiredArgsConstructor
 public class ExportService {
@@ -24,6 +26,8 @@ public class ExportService {
     private final AnalyticsService analytics;
     private final SettingsService settings;
     private final AuditService audit;
+
+    private static final DateTimeFormatter CSV_DATE_FMT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
 
     private static final String[] INV_HEAD = {"BU", "Plant", "Category", "Department", "Sub-category", "Code", "Description", "Batch", "UOM", "Storage Loc",
             "Unrestricted Qty", "Quality Qty", "Blocked Qty", "Total Qty", "Unit Cost", "Total Value", "Unrestricted Value", "Quality Value", "Blocked Value",
@@ -52,6 +56,44 @@ public class ExportService {
         List<CalcItem> d = inventory.calculated(f);
         audit.log("Exported inventory", d.size() + " records");
         return book(Map.of("Inventory", sheet(INV_HEAD, d.stream().map(x -> invRow(x, t)).toList())));
+    }
+
+    public byte[] inventoryCsv(InventoryService.Filter f) {
+        Thresholds t = settings.thresholds();
+        List<CalcItem> d = inventory.calculated(f);
+        audit.log("Exported inventory (CSV)", d.size() + " records");
+        return csv(INV_HEAD, d.stream().map(x -> invRow(x, t)).toList());
+    }
+
+    private static byte[] csv(String[] head, List<List<Object>> rows) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('\uFEFF'); // UTF-8 BOM for Excel compatibility
+        appendCsvLine(sb, Arrays.asList((Object[]) head));
+        for (List<Object> row : rows) {
+            appendCsvLine(sb, row);
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void appendCsvLine(StringBuilder sb, List<Object> cells) {
+        for (int i = 0; i < cells.size(); i++) {
+            if (i > 0) sb.append(',');
+            Object v = cells.get(i);
+            String s;
+            if (v == null) {
+                s = "";
+            } else if (v instanceof LocalDate ld) {
+                s = ld.format(CSV_DATE_FMT);
+            } else {
+                s = v.toString();
+            }
+            if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) {
+                sb.append('"').append(s.replace("\"", "\"\"")).append('"');
+            } else {
+                sb.append(s);
+            }
+        }
+        sb.append("\r\n");
     }
 
     public byte[] actions() {

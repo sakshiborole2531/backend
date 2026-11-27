@@ -754,4 +754,175 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.byStatus[0].status").value("Unrestricted"))
                 .andExpect(jsonPath("$.byStatus[0].batchCount").value(3));
     }
+
+    // 12. Verify Inventory by Category API (/api/inventory/category-summary, /api/inventory/counts, /api/inventory/export/csv)
+    @Test
+    @DisplayName("12. Verify Inventory by Category summary, total row, combinable filters, hidden record count, and CSV export")
+    void verifyInventoryByCategoryScreenApis() throws Exception {
+        // Seed active records + an inactive plant record
+        Path file = writeSapExcelFile("Category_Seed.xlsx", List.of(
+                sapRow("RM-101", "MYCLAV ACTIVE POWDER", "1710", "RM01", "ZRAW", "BMYC01", "100", "50000", "2025-11-01", "2026-12-15"),
+                sapRow("RM-102", "LACTOSE MONOHYDRATE", "1720", "RM01", "ZRAW", "BLAC02", "200", "80000", "2026-09-01", "2027-09-01"),
+                sapRow("FG-103", "MYCLAV 625 TABLETS", "1100", "FG01", "ZFIN", "BMYC02", "300", "120000", "2026-08-01", "2027-08-01")
+        ));
+        automaticImportService.saveConfig(new AutomaticImportConfigRequest(
+                1L, tempDir.toString(), "Category_Seed.xlsx", file.toString(), 24, "REPLACE_IN_SCOPE", true, false, null, null));
+        automaticImportService.runNow(1L, true);
+
+        // Add 1 record belonging to an inactive plant ("OLD-INACTIVE-PLANT") to verify hidden record counts
+        Plant inactivePlant = new Plant();
+        inactivePlant.setId(99L);
+        inactivePlant.setName("OLD-INACTIVE-PLANT");
+        inactivePlant.setSapCode("9999");
+        inactivePlant.setBuCode("API");
+        inactivePlant.setBusinessUnitId(1L);
+        inactivePlant.setActive(false);
+        plantStore.put(99L, inactivePlant);
+
+        InventoryItem hiddenItem = new InventoryItem();
+        hiddenItem.setId(999L);
+        hiddenItem.setPlant("OLD-INACTIVE-PLANT");
+        hiddenItem.setBuCode("API");
+        hiddenItem.setMatType("Raw Material");
+        hiddenItem.setCode("RM-HIDDEN");
+        hiddenItem.setName("Hidden Inactive Plant Item");
+        hiddenItem.setBatch("BHID01");
+        hiddenItem.setUnrestrictedQty(new java.math.BigDecimal("50"));
+        hiddenItem.setUnitCost(new java.math.BigDecimal("100"));
+        inventoryStore.put(999L, hiddenItem);
+
+        InventoryService invService = new InventoryService(inventoryRepo, actionRepo, calcService, settingsService, currentUserService, masterLookup, auditService);
+        ActionService actService = new ActionService(actionRepo, inventoryRepo, invService, calcService, settingsService, currentUserService, auditService);
+        AnalyticsService analyticsService = new AnalyticsService(invService, actService, settingsService, plantRepo, buRepo, currentUserService);
+        ExportService expService = new ExportService(invService, actService, analyticsService, settingsService, auditService);
+        InventoryController invController = new InventoryController(invService, importService, expService);
+
+        MockMvc invMvc = MockMvcBuilders.standaloneSetup(invController)
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
+
+        // a) Unfiltered GET /api/inventory/category-summary returns 6 goods categories, dynamic total row, and hidden count
+        invMvc.perform(get("/api/inventory/category-summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.categorySummaries.length()").value(6))
+                .andExpect(jsonPath("$.categorySummaries[0].category").value("Raw Material"))
+                .andExpect(jsonPath("$.categorySummaries[0].materialCount").value(2))
+                .andExpect(jsonPath("$.categorySummaries[0].batchCount").value(2))
+                .andExpect(jsonPath("$.categorySummaries[0].unrestrictedValue").value(130000.0))
+                .andExpect(jsonPath("$.categorySummaries[0].totalValue").value(130000.0))
+                .andExpect(jsonPath("$.categorySummaries[3].category").value("Finished Goods"))
+                .andExpect(jsonPath("$.categorySummaries[3].materialCount").value(1))
+                .andExpect(jsonPath("$.categorySummaries[3].batchCount").value(1))
+                .andExpect(jsonPath("$.categorySummaries[3].totalValue").value(120000.0))
+                .andExpect(jsonPath("$.overallTotals.totalMaterials").value(3))
+                .andExpect(jsonPath("$.overallTotals.totalBatches").value(3))
+                .andExpect(jsonPath("$.overallTotals.totalUnrestrictedValue").value(250000.0))
+                .andExpect(jsonPath("$.overallTotals.totalInventoryValue").value(250000.0))
+                .andExpect(jsonPath("$.totalRecordCount").value(3))
+                .andExpect(jsonPath("$.visibleRecordCount").value(3))
+                .andExpect(jsonPath("$.hiddenRecordCount").value(1))
+                .andExpect(jsonPath("$.recordCountText").value("3 of 3 records · 1 hidden (inactive plant)"));
+
+        // b) Combinable filters: search=MYCLAV + stockStatus=Unrestricted
+        invMvc.perform(get("/api/inventory/category-summary")
+                        .param("search", "MYCLAV")
+                        .param("stockStatus", "Unrestricted"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.visibleRecordCount").value(2))
+                .andExpect(jsonPath("$.totalRecordCount").value(3))
+                .andExpect(jsonPath("$.hiddenRecordCount").value(1))
+                .andExpect(jsonPath("$.recordCountText").value("2 of 3 records · 1 hidden (inactive plant)"))
+                .andExpect(jsonPath("$.overallTotals.totalMaterials").value(2))
+                .andExpect(jsonPath("$.overallTotals.totalBatches").value(2))
+                .andExpect(jsonPath("$.overallTotals.totalInventoryValue").value(170000.0));
+
+        // c) Category selection detail API with search=MYCLAV + category=Raw Material
+        invMvc.perform(get("/api/inventory")
+                        .param("category", "Raw Material")
+                        .param("search", "MYCLAV"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].code").value("RM-101"))
+                .andExpect(jsonPath("$[0].name").value("MYCLAV ACTIVE POWDER"));
+
+        // d) Filtered CSV export via GET /api/inventory/export/csv?search=MYCLAV&category=Raw Material
+        String csvContent = invMvc.perform(get("/api/inventory/export/csv")
+                        .param("category", "Raw Material")
+                        .param("search", "MYCLAV"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", org.hamcrest.Matchers.containsString("text/csv")))
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(csvContent).contains("BU,Plant,Category,Department,Sub-category,Code,Description,Batch");
+        assertThat(csvContent).contains("RM-101,MYCLAV ACTIVE POWDER,BMYC01");
+        assertThat(csvContent).doesNotContain("RM-102");
+        assertThat(csvContent).doesNotContain("FG-103");
+        assertThat(csvContent).doesNotContain("RM-HIDDEN");
+
+        // e) Stock Status Summary API (/api/inventory/stock-status-summary)
+        // Add a Quality & Blocked record to verify all 4 status cards, percentages, and 7-category breakdowns
+        InventoryItem qcAndBlockedItem = new InventoryItem();
+        qcAndBlockedItem.setId(500L);
+        qcAndBlockedItem.setPlant("PITHAMPUR-API");
+        qcAndBlockedItem.setBuCode("API");
+        qcAndBlockedItem.setMatType("Intermediate");
+        qcAndBlockedItem.setCode("INT-201");
+        qcAndBlockedItem.setName("MYCLAV INTERMEDIATE GRANULES");
+        qcAndBlockedItem.setBatch("BINT01");
+        qcAndBlockedItem.setUnrestrictedQty(java.math.BigDecimal.ZERO);
+        qcAndBlockedItem.setQualityQty(new java.math.BigDecimal("100"));
+        qcAndBlockedItem.setBlockedQty(new java.math.BigDecimal("50"));
+        qcAndBlockedItem.setUnitCost(new java.math.BigDecimal("1000"));
+        inventoryStore.put(500L, qcAndBlockedItem);
+
+        // Total active stock value is now:
+        // Unrestricted: 50,000 + 80,000 + 120,000 = 250,000 (3 batches)
+        // Quality: 100 * 1000 = 100,000 (1 batch)
+        // Blocked: 50 * 1000 = 50,000 (1 batch)
+        // Total value = 400,000 across 4 visible batches (+1 hidden inactive plant record = 5 DB records)
+        // Percentages: Unrestricted = 62.5%, Quality = 25.0%, Blocked = 12.5%
+        invMvc.perform(get("/api/inventory/stock-status-summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalInventoryRecords").value(5))
+                .andExpect(jsonPath("$.totalRecordCount").value(4))
+                .andExpect(jsonPath("$.visibleRecordCount").value(4))
+                .andExpect(jsonPath("$.hiddenRecordCount").value(1))
+                .andExpect(jsonPath("$.inactivePlantRecordCount").value(1))
+                .andExpect(jsonPath("$.recordCountText").value("4 of 4 records · 1 hidden (inactive plant)"))
+                .andExpect(jsonPath("$.totalStockValue").value(400000.0))
+                .andExpect(jsonPath("$.totalBatchCount").value(4))
+                .andExpect(jsonPath("$.unrestrictedValue").value(250000.0))
+                .andExpect(jsonPath("$.unrestrictedBatchCount").value(3))
+                .andExpect(jsonPath("$.unrestrictedPercentage").value(62.5))
+                .andExpect(jsonPath("$.qualityValue").value(100000.0))
+                .andExpect(jsonPath("$.qualityBatchCount").value(1))
+                .andExpect(jsonPath("$.qualityPercentage").value(25.0))
+                .andExpect(jsonPath("$.blockedValue").value(50000.0))
+                .andExpect(jsonPath("$.blockedBatchCount").value(1))
+                .andExpect(jsonPath("$.blockedPercentage").value(12.5))
+                .andExpect(jsonPath("$.cards.length()").value(4))
+                .andExpect(jsonPath("$.categoryBreakdowns.length()").value(7))
+                .andExpect(jsonPath("$.categoryBreakdowns[0].category").value("Raw Material"))
+                .andExpect(jsonPath("$.categoryBreakdowns[0].unrestrictedValue").value(130000.0))
+                .andExpect(jsonPath("$.categoryBreakdowns[0].totalValue").value(130000.0))
+                .andExpect(jsonPath("$.categoryBreakdowns[1].category").value("Intermediate"))
+                .andExpect(jsonPath("$.categoryBreakdowns[1].qualityValue").value(100000.0))
+                .andExpect(jsonPath("$.categoryBreakdowns[1].blockedValue").value(50000.0))
+                .andExpect(jsonPath("$.categoryBreakdowns[1].totalValue").value(150000.0));
+
+        // f) Combinable filters on Stock Status Summary: category=Intermediate + stockStatus=Quality + search=MYCLAV
+        invMvc.perform(get("/api/inventory/stock-status-summary")
+                        .param("category", "Intermediate")
+                        .param("stockStatus", "Quality")
+                        .param("search", "MYCLAV"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.visibleRecordCount").value(1))
+                .andExpect(jsonPath("$.totalRecordCount").value(4))
+                .andExpect(jsonPath("$.hiddenRecordCount").value(1))
+                .andExpect(jsonPath("$.totalStockValue").value(150000.0))
+                .andExpect(jsonPath("$.qualityValue").value(100000.0))
+                .andExpect(jsonPath("$.qualityBatchCount").value(1))
+                .andExpect(jsonPath("$.blockedValue").value(50000.0))
+                .andExpect(jsonPath("$.blockedBatchCount").value(1));
+    }
 }

@@ -176,27 +176,44 @@ public class AnalyticsService {
             long uCount = r.stream().filter(x -> x.unrestrictedQty() > 0).count();
             long qCount = r.stream().filter(x -> x.qualityQty() > 0).count();
             long bCount = r.stream().filter(x -> x.blockedQty() > 0).count();
+            double uVal = sum(r, CalcItem::uVal);
+            double qVal = sum(r, CalcItem::qVal);
+            double bVal = sum(r, CalcItem::bVal);
+            double totVal = sum(r, CalcItem::value);
             Map<String, Object> cm = new LinkedHashMap<>();
             cm.put("category", c);
+            cm.put("c", c);
             cm.put("short", SHORT.get(c));
+            cm.put("shortCode", SHORT.get(c));
             cm.put("n", r.size());
             cm.put("batchCount", r.size());
-            cm.put("u", sum(r, CalcItem::uVal));
+            cm.put("u", uVal);
+            cm.put("unrestrictedValue", uVal);
             cm.put("uN", uCount);
             cm.put("unrestrictedBatchCount", uCount);
-            cm.put("q", sum(r, CalcItem::qVal));
+            cm.put("q", qVal);
+            cm.put("qualityValue", qVal);
             cm.put("qN", qCount);
             cm.put("qualityBatchCount", qCount);
-            cm.put("b", sum(r, CalcItem::bVal));
+            cm.put("b", bVal);
+            cm.put("blockedValue", bVal);
             cm.put("bN", bCount);
             cm.put("blockedBatchCount", bCount);
-            cm.put("v", sum(r, CalcItem::value));
+            cm.put("v", totVal);
+            cm.put("totalValue", totVal);
             return cm;
         }).toList());
+        double totalVal = ((Number) totalsMap.get("v")).doubleValue();
+        double uTotalVal = ((Number) totalsMap.get("u")).doubleValue();
+        double qTotalVal = ((Number) totalsMap.get("q")).doubleValue();
+        double bTotalVal = ((Number) totalsMap.get("b")).doubleValue();
         out.put("byStatus", List.of(
-                Map.of("status", "Unrestricted", "value", totalsMap.get("u"), "batchCount", totalsMap.get("unrestrictedBatchCount"), "n", totalsMap.get("uN")),
-                Map.of("status", "Quality", "value", totalsMap.get("q"), "batchCount", totalsMap.get("qualityBatchCount"), "n", totalsMap.get("qN")),
-                Map.of("status", "Blocked", "value", totalsMap.get("b"), "batchCount", totalsMap.get("blockedBatchCount"), "n", totalsMap.get("bN"))
+                Map.of("status", "Unrestricted", "value", uTotalVal, "batchCount", totalsMap.get("unrestrictedBatchCount"), "n", totalsMap.get("uN"),
+                        "percentageOfTotalValue", totalVal > 0 ? (uTotalVal * 100.0) / totalVal : 0.0),
+                Map.of("status", "Quality", "value", qTotalVal, "batchCount", totalsMap.get("qualityBatchCount"), "n", totalsMap.get("qN"),
+                        "percentageOfTotalValue", totalVal > 0 ? (qTotalVal * 100.0) / totalVal : 0.0),
+                Map.of("status", "Blocked", "value", bTotalVal, "batchCount", totalsMap.get("blockedBatchCount"), "n", totalsMap.get("bN"),
+                        "percentageOfTotalValue", totalVal > 0 ? (bTotalVal * 100.0) / totalVal : 0.0)
         ));
         out.put("aging", Arrays.stream(CalcService.BUCKETS).map(b -> {
             List<CalcItem> r = d.stream().filter(x -> b.equals(x.bucket())).toList();

@@ -2,7 +2,10 @@ package com.unichem.inventory.web;
 
 import com.unichem.inventory.dto.CalcItem;
 import com.unichem.inventory.dto.Dtos.ImportResult;
+import com.unichem.inventory.dto.Dtos.InventoryCategorySummaryResponseDto;
+import com.unichem.inventory.dto.Dtos.InventoryRecordCountsDto;
 import com.unichem.inventory.dto.Dtos.InventoryRequest;
+import com.unichem.inventory.dto.Dtos.StockStatusSummaryResponseDto;
 import com.unichem.inventory.service.*;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -59,12 +62,132 @@ public class InventoryController {
         return new InventoryService.Filter(bu, plant, cat, status, dept, loc, q, minValue, null, null);
     }
 
+    private static String pick(String primary, String alias) {
+        return (primary != null && !primary.isBlank()) ? primary : alias;
+    }
+
     @GetMapping @PreAuthorize("hasAuthority('view.inventory')")
-    public List<CalcItem> list(@RequestParam(required = false) String bu, @RequestParam(required = false) String plant,
-                               @RequestParam(required = false) String cat, @RequestParam(required = false) String status,
-                               @RequestParam(required = false) String dept, @RequestParam(required = false) String loc,
-                               @RequestParam(required = false) String q, @RequestParam(required = false) Double minValue, @RequestParam(required = false) LocalDate from, @RequestParam(required = false) LocalDate to) {
+    public List<CalcItem> list(@RequestParam(required = false) String bu,
+                               @RequestParam(required = false) String plant,
+                               @RequestParam(required = false) String cat,
+                               @RequestParam(required = false) String category,
+                               @RequestParam(required = false) String status,
+                               @RequestParam(required = false) String stockStatus,
+                               @RequestParam(required = false) String dept,
+                               @RequestParam(required = false) String department,
+                               @RequestParam(required = false) String loc,
+                               @RequestParam(required = false) String q,
+                               @RequestParam(required = false) String search,
+                               @RequestParam(required = false) Double minValue,
+                               @RequestParam(required = false) LocalDate from,
+                               @RequestParam(required = false) LocalDate to) {
+        return inventory.calculated(filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        ));
+    }
+
+    /** backward-compatible 10-arg overload used by unit tests */
+    public List<CalcItem> list(String bu, String plant, String cat, String status, String dept, String loc, String q, Double minValue, LocalDate from, LocalDate to) {
         return inventory.calculated(filter(bu, plant, cat, status, dept, loc, q, minValue, from, to));
+    }
+
+    @GetMapping({"/category-summary", "/summary"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<InventoryCategorySummaryResponseDto> categorySummary(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        return ResponseEntity.ok(inventory.categorySummary(filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        )));
+    }
+
+    @GetMapping({"/stock-status-summary", "/status-summary"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<StockStatusSummaryResponseDto> stockStatusSummary(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        return ResponseEntity.ok(inventory.stockStatusSummary(filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        )));
+    }
+
+    @GetMapping("/counts") @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<InventoryRecordCountsDto> recordCounts(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        return ResponseEntity.ok(inventory.recordCounts(filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        )));
     }
 
     @GetMapping("/{id}") @PreAuthorize("hasAuthority('view.inventory')")
@@ -177,9 +300,72 @@ public class InventoryController {
     }
 
     @GetMapping("/export") @PreAuthorize("hasAuthority('export.data')")
-    public ResponseEntity<byte[]> exportXlsx(@RequestParam(required = false) String bu, @RequestParam(required = false) String plant,
-                                             @RequestParam(required = false) String cat, @RequestParam(required = false) String q) {
+    public ResponseEntity<byte[]> exportXlsx(@RequestParam(required = false) String bu,
+                                             @RequestParam(required = false) String plant,
+                                             @RequestParam(required = false) String cat,
+                                             @RequestParam(required = false) String category,
+                                             @RequestParam(required = false) String status,
+                                             @RequestParam(required = false) String stockStatus,
+                                             @RequestParam(required = false) String dept,
+                                             @RequestParam(required = false) String department,
+                                             @RequestParam(required = false) String loc,
+                                             @RequestParam(required = false) String q,
+                                             @RequestParam(required = false) String search,
+                                             @RequestParam(required = false) Double minValue,
+                                             @RequestParam(required = false) LocalDate from,
+                                             @RequestParam(required = false) LocalDate to,
+                                             @RequestParam(defaultValue = "xlsx") String format) {
+        InventoryService.Filter f = filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        );
+        if ("csv".equalsIgnoreCase(format)) {
+            return csv(export.inventoryCsv(f), "Unichem_Inventory_" + LocalDate.now() + ".csv");
+        }
+        return xlsx(export.inventory(f), "Unichem_Inventory_" + LocalDate.now() + ".xlsx");
+    }
+
+    /** backward-compatible 4-arg overload */
+    public ResponseEntity<byte[]> exportXlsx(String bu, String plant, String cat, String q) {
         return xlsx(export.inventory(filter(bu, plant, cat, null, null, null, q, null)), "Unichem_Inventory_" + LocalDate.now() + ".xlsx");
+    }
+
+    @GetMapping("/export/csv") @PreAuthorize("hasAuthority('export.data')")
+    public ResponseEntity<byte[]> exportCsv(@RequestParam(required = false) String bu,
+                                            @RequestParam(required = false) String plant,
+                                            @RequestParam(required = false) String cat,
+                                            @RequestParam(required = false) String category,
+                                            @RequestParam(required = false) String status,
+                                            @RequestParam(required = false) String stockStatus,
+                                            @RequestParam(required = false) String dept,
+                                            @RequestParam(required = false) String department,
+                                            @RequestParam(required = false) String loc,
+                                            @RequestParam(required = false) String q,
+                                            @RequestParam(required = false) String search,
+                                            @RequestParam(required = false) Double minValue,
+                                            @RequestParam(required = false) LocalDate from,
+                                            @RequestParam(required = false) LocalDate to) {
+        InventoryService.Filter f = filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        );
+        return csv(export.inventoryCsv(f), "Unichem_Inventory_" + LocalDate.now() + ".csv");
     }
 
     @GetMapping("/template/{kind}") @PreAuthorize("hasAnyAuthority('import.data','export.data')")
@@ -190,5 +376,10 @@ public class InventoryController {
     static ResponseEntity<byte[]> xlsx(byte[] data, String name) {
         return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + name + "\"")
                 .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")).body(data);
+    }
+
+    static ResponseEntity<byte[]> csv(byte[] data, String name) {
+        return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + name + "\"")
+                .contentType(MediaType.parseMediaType("text/csv; charset=UTF-8")).body(data);
     }
 }
