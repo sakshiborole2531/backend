@@ -924,5 +924,81 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.qualityBatchCount").value(1))
                 .andExpect(jsonPath("$.blockedValue").value(50000.0))
                 .andExpect(jsonPath("$.blockedBatchCount").value(1));
+
+        // g) Inventory Aging Summary, Management Lens, Bucket Filtering, Paginated Details & Aged CSV Export
+        // Set explicit receiptDate on qcAndBlockedItem so it is aged >365 days (e.g. 420 days old) and High Value (>= 500,000)
+        qcAndBlockedItem.setReceiptDate(LocalDate.now().minusDays(420));
+        qcAndBlockedItem.setUnitCost(new java.math.BigDecimal("4000")); // qty=150 * 4000 = 600,000 (>= 500,000 highValue threshold)
+
+        // Add another aged record in 181-365 bucket (220 days old, Unrestricted, value = 200,000)
+        InventoryItem aged181Item = new InventoryItem();
+        aged181Item.setId(501L);
+        aged181Item.setPlant("PITHAMPUR-API");
+        aged181Item.setBuCode("API");
+        aged181Item.setMatType("Raw Material");
+        aged181Item.setCode("RM-202");
+        aged181Item.setName("MYCLAV AGED EXCIPIENT");
+        aged181Item.setBatch("BAGED220");
+        aged181Item.setUnrestrictedQty(new java.math.BigDecimal("200"));
+        aged181Item.setQualityQty(java.math.BigDecimal.ZERO);
+        aged181Item.setBlockedQty(java.math.BigDecimal.ZERO);
+        aged181Item.setUnitCost(new java.math.BigDecimal("1000"));
+        aged181Item.setReceiptDate(LocalDate.now().minusDays(220));
+        inventoryStore.put(501L, aged181Item);
+
+        // Verify GET /api/inventory/aging-summary (default lens=All, defaultOver180=true for detail table)
+        invMvc.perform(get("/api/inventory/aging-summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.buckets.length()").value(5))
+                .andExpect(jsonPath("$.buckets[0].bucket").value("0–30"))
+                .andExpect(jsonPath("$.buckets[1].bucket").value("31–90"))
+                .andExpect(jsonPath("$.buckets[2].bucket").value("91–180"))
+                .andExpect(jsonPath("$.buckets[3].bucket").value("181–365"))
+                .andExpect(jsonPath("$.buckets[4].bucket").value(">365"))
+                .andExpect(jsonPath("$.categorySummaries").isNotEmpty())
+                // Intermediate category has 1 aged >180 record (qcAndBlockedItem: value=600,000, restricted=600,000, highValueItemCount=1)
+                .andExpect(jsonPath("$.categorySummaries[1].category").value("Intermediate"))
+                .andExpect(jsonPath("$.categorySummaries[1].batchCount").value(1))
+                .andExpect(jsonPath("$.categorySummaries[1].agedValue").value(600000.0))
+                .andExpect(jsonPath("$.categorySummaries[1].restrictedValue").value(600000.0))
+                .andExpect(jsonPath("$.categorySummaries[1].highValueItemCount").value(1))
+                // Management detail table shows >180-day records by default, sorted oldest first (420d before 220d)
+                .andExpect(jsonPath("$.detailPage.items[0].age").value(org.hamcrest.Matchers.greaterThanOrEqualTo(390)))
+                .andExpect(jsonPath("$.detailPage.items[0].responsibleFunction").isNotEmpty())
+                .andExpect(jsonPath("$.detailPage.items[0].requiredAction").isNotEmpty());
+
+        // Verify Management Lens = HV (High-value + aged) and BR (Blocked/restricted + aged)
+        invMvc.perform(get("/api/inventory/aging-summary").param("lens", "HV"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.selectedLens").value("HV"))
+                .andExpect(jsonPath("$.managementDetailCount").value(1))
+                .andExpect(jsonPath("$.detailPage.items[0].code").value("INT-201"));
+
+        invMvc.perform(get("/api/inventory/aging-summary").param("lens", "BR"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.selectedLens").value("BR"))
+                .andExpect(jsonPath("$.managementDetailCount").value(1))
+                .andExpect(jsonPath("$.detailPage.items[0].code").value("INT-201"));
+
+        // Verify Chart click bucket filtering (bucket=181-365) and pagination on /api/inventory/aging/details
+        invMvc.perform(get("/api/inventory/aging/details")
+                        .param("bucket", "181-365")
+                        .param("page", "0")
+                        .param("size", "10"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.selectedBucket").value("181–365"))
+                .andExpect(jsonPath("$.items[0].bucket").value("181–365"));
+
+        // Verify Aged Inventory CSV export respecting lens + bucket + search filters
+        String agingCsv = invMvc.perform(get("/api/inventory/aging/export/csv")
+                        .param("lens", "BR")
+                        .param("search", "MYCLAV"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", org.hamcrest.Matchers.containsString("text/csv")))
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(agingCsv).contains("Responsible Function,Required Action");
+        assertThat(agingCsv).contains("INT-201");
+        assertThat(agingCsv).doesNotContain("RM-202");
     }
 }

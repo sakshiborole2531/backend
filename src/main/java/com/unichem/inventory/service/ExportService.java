@@ -2,6 +2,7 @@ package com.unichem.inventory.service;
 
 import com.unichem.inventory.domain.ActionItem;
 import com.unichem.inventory.dto.CalcItem;
+import com.unichem.inventory.dto.Dtos.AgingDetailItemDto;
 import com.unichem.inventory.dto.Thresholds;
 import lombok.RequiredArgsConstructor;
 import org.apache.poi.ss.usermodel.*;
@@ -51,6 +52,20 @@ public class ExportService {
                 ActionService.daysLeft(a), ActionService.escalation(a), a.getClosedDate(), a.getClosure(), a.getRemarks());
     }
 
+    private static final String[] AGING_HEAD = {
+            "BU", "Plant", "Description", "Code", "Category", "Department", "Sub-category", "Storage Loc", "Batch/Lot", "UOM",
+            "Quantity", "Unrestricted Qty", "Quality Qty", "Blocked Qty", "Unit Cost", "Value", "Stock Status",
+            "Lying Since", "Age (d)", "Bucket", "Priority", "Responsible Function", "Required Action", "Action ID", "Action Stage"
+    };
+
+    private List<Object> agingRow(AgingDetailItemDto x) {
+        return Arrays.asList(
+                x.bu(), x.plant(), x.description(), x.code(), x.category(), x.dept(), x.subCat(), x.storageLoc(), x.batch(), x.uom(),
+                x.quantity(), x.unrestrictedQty(), x.qualityQty(), x.blockedQty(), x.unitCost(), Math.round(x.value()), x.stockStatus(),
+                x.lying(), x.age(), x.bucket(), x.priority(), x.responsibleFunction(), x.requiredAction(), x.actionId(), x.actionStage()
+        );
+    }
+
     public byte[] inventory(InventoryService.Filter f) {
         Thresholds t = settings.thresholds();
         List<CalcItem> d = inventory.calculated(f);
@@ -58,11 +73,37 @@ public class ExportService {
         return book(Map.of("Inventory", sheet(INV_HEAD, d.stream().map(x -> invRow(x, t)).toList())));
     }
 
+    public byte[] inventory(InventoryService.Filter f, String lens, String bucket, Boolean defaultOver180) {
+        if ((lens != null && !lens.isBlank() && !"All".equalsIgnoreCase(lens))
+                || (bucket != null && !bucket.isBlank() && !"All".equalsIgnoreCase(bucket))
+                || Boolean.TRUE.equals(defaultOver180)) {
+            List<AgingDetailItemDto> rows = inventory.agingDetailItems(f, lens, bucket, Boolean.TRUE.equals(defaultOver180));
+            audit.log("Exported aged inventory", rows.size() + " records");
+            return book(Map.of("Aged Inventory", sheet(AGING_HEAD, rows.stream().map(this::agingRow).toList())));
+        }
+        return inventory(f);
+    }
+
     public byte[] inventoryCsv(InventoryService.Filter f) {
         Thresholds t = settings.thresholds();
         List<CalcItem> d = inventory.calculated(f);
         audit.log("Exported inventory (CSV)", d.size() + " records");
         return csv(INV_HEAD, d.stream().map(x -> invRow(x, t)).toList());
+    }
+
+    public byte[] inventoryCsv(InventoryService.Filter f, String lens, String bucket, Boolean defaultOver180) {
+        if ((lens != null && !lens.isBlank() && !"All".equalsIgnoreCase(lens))
+                || (bucket != null && !bucket.isBlank() && !"All".equalsIgnoreCase(bucket))
+                || Boolean.TRUE.equals(defaultOver180)) {
+            return agingCsv(f, lens, bucket, Boolean.TRUE.equals(defaultOver180));
+        }
+        return inventoryCsv(f);
+    }
+
+    public byte[] agingCsv(InventoryService.Filter f, String lens, String bucket, boolean defaultOver180) {
+        List<AgingDetailItemDto> rows = inventory.agingDetailItems(f, lens, bucket, defaultOver180);
+        audit.log("Exported aged inventory (CSV)", rows.size() + " records");
+        return csv(AGING_HEAD, rows.stream().map(this::agingRow).toList());
     }
 
     private static byte[] csv(String[] head, List<List<Object>> rows) {

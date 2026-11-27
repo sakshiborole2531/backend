@@ -1,7 +1,9 @@
 package com.unichem.inventory.web;
 
 import com.unichem.inventory.dto.CalcItem;
+import com.unichem.inventory.dto.Dtos.AgingDetailPageDto;
 import com.unichem.inventory.dto.Dtos.ImportResult;
+import com.unichem.inventory.dto.Dtos.InventoryAgingSummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.InventoryCategorySummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.InventoryRecordCountsDto;
 import com.unichem.inventory.dto.Dtos.InventoryRequest;
@@ -80,8 +82,10 @@ public class InventoryController {
                                @RequestParam(required = false) String search,
                                @RequestParam(required = false) Double minValue,
                                @RequestParam(required = false) LocalDate from,
-                               @RequestParam(required = false) LocalDate to) {
-        return inventory.calculated(filter(
+                               @RequestParam(required = false) LocalDate to,
+                               @RequestParam(required = false) String lens,
+                               @RequestParam(required = false) String bucket) {
+        List<CalcItem> items = inventory.calculated(filter(
                 bu,
                 plant,
                 pick(cat, category),
@@ -93,6 +97,19 @@ public class InventoryController {
                 from,
                 to
         ));
+        boolean hasLens = lens != null && !lens.isBlank() && !"All".equalsIgnoreCase(lens.trim());
+        boolean hasBucket = bucket != null && !bucket.isBlank() && !"All".equalsIgnoreCase(bucket.trim());
+        if (!hasLens && !hasBucket) {
+            return items;
+        }
+        String normLens = InventoryService.normalizeAgingLens(lens);
+        String normBucket = InventoryService.normalizeAgingBucket(bucket);
+        var thresholds = inventory.thresholds();
+        return items.stream()
+                .filter(x -> x.age() != null)
+                .filter(x -> InventoryService.matchesAgingLens(x, normLens, thresholds))
+                .filter(x -> InventoryService.matchesAgingBucket(x, normBucket, thresholds.agingDays()))
+                .toList();
     }
 
     /** backward-compatible 10-arg overload used by unit tests */
@@ -158,6 +175,124 @@ public class InventoryController {
                 from,
                 to
         )));
+    }
+
+    @GetMapping({"/aging-summary", "/aging"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<InventoryAgingSummaryResponseDto> agingSummary(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String lens,
+            @RequestParam(required = false) String bucket,
+            @RequestParam(defaultValue = "true") boolean defaultOver180,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size) {
+        return ResponseEntity.ok(inventory.agingSummary(
+                filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                lens,
+                bucket,
+                defaultOver180,
+                page,
+                size
+        ));
+    }
+
+    @GetMapping("/aging/details") @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<AgingDetailPageDto> agingDetails(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String lens,
+            @RequestParam(required = false) String bucket,
+            @RequestParam(defaultValue = "true") boolean defaultOver180,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size) {
+        return ResponseEntity.ok(inventory.agingDetailsPage(
+                filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                lens,
+                bucket,
+                defaultOver180,
+                page,
+                size
+        ));
+    }
+
+    @GetMapping("/aging/export/csv") @PreAuthorize("hasAuthority('export.data')")
+    public ResponseEntity<byte[]> exportAgingCsv(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String lens,
+            @RequestParam(required = false) String bucket,
+            @RequestParam(defaultValue = "true") boolean defaultOver180) {
+        InventoryService.Filter f = filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        );
+        return csv(export.agingCsv(f, lens, bucket, defaultOver180), "Unichem_Aged_Inventory_" + LocalDate.now() + ".csv");
     }
 
     @GetMapping("/counts") @PreAuthorize("hasAuthority('view.inventory')")
@@ -314,6 +449,9 @@ public class InventoryController {
                                              @RequestParam(required = false) Double minValue,
                                              @RequestParam(required = false) LocalDate from,
                                              @RequestParam(required = false) LocalDate to,
+                                             @RequestParam(required = false) String lens,
+                                             @RequestParam(required = false) String bucket,
+                                             @RequestParam(required = false) Boolean defaultOver180,
                                              @RequestParam(defaultValue = "xlsx") String format) {
         InventoryService.Filter f = filter(
                 bu,
@@ -328,9 +466,9 @@ public class InventoryController {
                 to
         );
         if ("csv".equalsIgnoreCase(format)) {
-            return csv(export.inventoryCsv(f), "Unichem_Inventory_" + LocalDate.now() + ".csv");
+            return csv(export.inventoryCsv(f, lens, bucket, defaultOver180), "Unichem_Inventory_" + LocalDate.now() + ".csv");
         }
-        return xlsx(export.inventory(f), "Unichem_Inventory_" + LocalDate.now() + ".xlsx");
+        return xlsx(export.inventory(f, lens, bucket, defaultOver180), "Unichem_Inventory_" + LocalDate.now() + ".xlsx");
     }
 
     /** backward-compatible 4-arg overload */
@@ -352,7 +490,10 @@ public class InventoryController {
                                             @RequestParam(required = false) String search,
                                             @RequestParam(required = false) Double minValue,
                                             @RequestParam(required = false) LocalDate from,
-                                            @RequestParam(required = false) LocalDate to) {
+                                            @RequestParam(required = false) LocalDate to,
+                                            @RequestParam(required = false) String lens,
+                                            @RequestParam(required = false) String bucket,
+                                            @RequestParam(required = false) Boolean defaultOver180) {
         InventoryService.Filter f = filter(
                 bu,
                 plant,
@@ -365,7 +506,7 @@ public class InventoryController {
                 from,
                 to
         );
-        return csv(export.inventoryCsv(f), "Unichem_Inventory_" + LocalDate.now() + ".csv");
+        return csv(export.inventoryCsv(f, lens, bucket, defaultOver180), "Unichem_Inventory_" + LocalDate.now() + ".csv");
     }
 
     @GetMapping("/template/{kind}") @PreAuthorize("hasAnyAuthority('import.data','export.data')")
