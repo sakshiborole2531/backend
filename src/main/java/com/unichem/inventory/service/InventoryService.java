@@ -89,6 +89,28 @@ public class InventoryService {
         return settings.thresholds();
     }
 
+    /**
+     * Resolves a Business Unit code from either explicit `bu` string or `businessUnitId`
+     * using existing master data. Supports drill-down by businessUnitId or bu code.
+     */
+    public String resolveBu(String bu, Long businessUnitId) {
+        if (bu != null && !bu.isBlank() && !"All".equalsIgnoreCase(bu.trim())) {
+            return bu.trim();
+        }
+        if (businessUnitId == null) {
+            return bu;
+        }
+        MasterLookup.Ctx ctx = lookup.ctx();
+        if (ctx != null && ctx.bus() != null) {
+            for (BusinessUnit b : ctx.bus()) {
+                if (businessUnitId.equals(b.getId())) {
+                    return b.getCode();
+                }
+            }
+        }
+        throw new NotFoundException("Business Unit " + businessUnitId + " not found");
+    }
+
     /** All records the user may see (data scope + active plants), calculated as of today. */
     @Transactional(readOnly = true)
     public List<CalcItem> calculated(Filter f) {
@@ -1127,6 +1149,1098 @@ public class InventoryService {
                 categorySummaries,
                 categoryTotals,
                 detailPage
+        );
+    }
+
+    /**
+     * Normalizes a Shelf-Life Band query parameter for Expiry Monitoring:
+     * - "ALL" / "All" -> "All"
+     * - "EXPIRED" / "Expired" -> "Expired"
+     * - "0_30" / "0-30" / "0–30" / "≤30" / "<=30" -> "≤30"
+     * - "31_90" / "31-90" / "31–90" -> "31–90"
+     * - "91_180" / "91-180" / "91–180" -> "91–" + expiryThresholdDays
+     * - "WITHOUT_ACTION" / "NO_ACTION" -> "WITHOUT_ACTION"
+     */
+    public static String normalizeExpiryBand(String raw, int expiryThresholdDays) {
+        if (raw == null || raw.isBlank() || "All".equalsIgnoreCase(raw.trim())) {
+            return "All";
+        }
+        String s = raw.trim();
+        String u = s.toUpperCase().replace('–', '-').replace('_', '-').replace(" ", "");
+        if ("ALL".equals(u) || "TOTAL".equals(u) || "LE180".equals(u) || "<=180".equals(u) || "≤180".equals(u)) {
+            return "All";
+        }
+        if ("EXPIRED".equals(u) || "ALREADY-EXPIRED".equals(u) || "<0".equals(u)) {
+            return "Expired";
+        }
+        if ("0-30".equals(u) || "<=30".equals(u) || "≤30".equals(u) || "LE30".equals(u) || "WITHIN30".equals(u)) {
+            return "≤30";
+        }
+        if ("31-90".equals(u) || "WITHIN31TO90".equals(u)) {
+            return "31–90";
+        }
+        if (u.startsWith("91-") || "WITHIN91TO180".equals(u)) {
+            return "91–" + expiryThresholdDays;
+        }
+        if ("WITHOUT-ACTION".equals(u) || "NO-ACTION".equals(u) || "UNASSIGNED".equals(u) || "WITHOUTACTIONPLAN".equals(u)) {
+            return "WITHOUT_ACTION";
+        }
+        return s;
+    }
+
+    public static String expiryBandCode(String normalizedBand, int expiryThresholdDays) {
+        if (normalizedBand == null || "All".equalsIgnoreCase(normalizedBand)) return "ALL";
+        if ("Expired".equalsIgnoreCase(normalizedBand)) return "EXPIRED";
+        if ("≤30".equals(normalizedBand)) return "0_30";
+        if ("31–90".equals(normalizedBand)) return "31_90";
+        if (("91–" + expiryThresholdDays).equals(normalizedBand) || normalizedBand.startsWith("91")) return "91_180";
+        if ("WITHOUT_ACTION".equalsIgnoreCase(normalizedBand)) return "WITHOUT_ACTION";
+        return normalizedBand;
+    }
+
+    public static boolean matchesExpiryBand(
+            CalcItem x,
+            String normalizedBand,
+            int expiryThresholdDays,
+            Map<String, ActionItem> openActionsByKey) {
+        if (x.rsl() == null || x.rsl() > expiryThresholdDays) return false;
+        if (normalizedBand == null || "All".equalsIgnoreCase(normalizedBand)) return true;
+        if ("WITHOUT_ACTION".equalsIgnoreCase(normalizedBand)) {
+            return x.itemKey() == null || openActionsByKey == null || !openActionsByKey.containsKey(x.itemKey());
+        }
+        if (x.band() == null) return false;
+        return normalizedBand.equalsIgnoreCase(x.band())
+                || normalizedBand.replace('–', '-').equalsIgnoreCase(x.band().replace('–', '-'));
+    }
+
+    private ExpiryMonitoringItemDto toExpiryMonitoringItem(
+            CalcItem x,
+            Map<String, ActionItem> openActionsByKey) {
+        ActionItem openAct = (x.itemKey() != null && openActionsByKey != null) ? openActionsByKey.get(x.itemKey()) : null;
+        boolean hasActionPlan = openAct != null;
+        String suggestedFn = ActionService.defaultFn(x);
+        String[] suggested = ActionService.suggest(x);
+
+        String actionPlan = openAct != null ? openAct.getPlan() : null;
+        String respFn = openAct != null ? openAct.getFunctionName() : null;
+        String respPerson = openAct != null ? openAct.getPerson() : null;
+        String responsible = null;
+        if (openAct != null) {
+            if (respFn != null && !respFn.isBlank() && respPerson != null && !respPerson.isBlank()) {
+                responsible = respFn + " · " + respPerson;
+            } else if (respPerson != null && !respPerson.isBlank()) {
+                responsible = respPerson;
+            } else if (respFn != null && !respFn.isBlank()) {
+                responsible = respFn;
+            }
+        }
+        LocalDate targetCompletion = openAct != null ? openAct.getTargetDate() : null;
+        String prio = (openAct != null && openAct.getPriority() != null && !openAct.getPriority().isBlank())
+                ? openAct.getPriority()
+                : x.prio();
+        String statusStr = (x.statuses() == null || x.statuses().isEmpty()) ? "Unrestricted" : String.join("/", x.statuses());
+        String monDateType = (x.dateType() != null && !x.dateType().isBlank()) ? x.dateType() : "Expiry";
+
+        return new ExpiryMonitoringItemDto(
+                x.id(),
+                x.itemKey(),
+                x.bu(),
+                x.plant(),
+                x.name(),
+                x.name(),
+                x.name(),
+                x.code(),
+                x.code(),
+                x.matType(),
+                x.matType(),
+                SHORT.getOrDefault(x.matType(), x.matType()),
+                x.dept(),
+                x.subCat(),
+                x.storageLoc(),
+                x.batch(),
+                x.uom(),
+                x.qty(),
+                x.qty(),
+                x.unrestrictedQty(),
+                x.qualityQty(),
+                x.blockedQty(),
+                x.unitCost(),
+                x.value(),
+                x.uVal(),
+                x.qVal(),
+                x.bVal(),
+                x.statuses(),
+                statusStr,
+                x.restricted(),
+                x.receiptDate(),
+                x.lying(),
+                x.lyingSince(),
+                x.age(),
+                x.bucket(),
+                x.mfgDate(),
+                x.expiryDate(),
+                x.expiryDate(),
+                monDateType,
+                monDateType,
+                x.rsl(),
+                x.rsl(),
+                x.band(),
+                x.band(),
+                x.lastIssueDate(),
+                x.dsi(),
+                x.movement(),
+                x.consStatus(),
+                x.flags(),
+                x.score(),
+                prio,
+                prio,
+                actionPlan,
+                responsible,
+                respFn,
+                respPerson,
+                targetCompletion,
+                targetCompletion,
+                openAct != null ? openAct.getId() : null,
+                openAct != null ? openAct.getStage() : null,
+                openAct != null ? openAct.getActionType() : null,
+                hasActionPlan,
+                suggestedFn,
+                suggested[0],
+                suggested[1]
+        );
+    }
+
+    /**
+     * Returns all filtered & sorted ExpiryMonitoringItemDto records within the expiry monitoring window (rsl <= expiryDays),
+     * filtered by the active Filter and Shelf-Life Band, sorted by remainingDays (rsl) ascending (most urgent / expired first).
+     */
+    @Transactional(readOnly = true)
+    public List<ExpiryMonitoringItemDto> expiryMonitoringItems(Filter f, String bandParam) {
+        Thresholds t = settings.thresholds();
+        String normBand = normalizeExpiryBand(bandParam, t.expiryDays());
+        List<CalcItem> base = calculated(f);
+
+        Map<String, ActionItem> openActionsByKey = new HashMap<>();
+        for (ActionItem a : actions.findAll()) {
+            if (!"Closed".equals(a.getStage()) && a.getItemKey() != null && !a.getItemKey().isBlank()) {
+                openActionsByKey.putIfAbsent(a.getItemKey(), a);
+            }
+        }
+
+        return base.stream()
+                .filter(x -> x.rsl() != null && x.rsl() <= t.expiryDays())
+                .filter(x -> matchesExpiryBand(x, normBand, t.expiryDays(), openActionsByKey))
+                .sorted(Comparator.comparingInt((CalcItem x) -> x.rsl() == null ? Integer.MAX_VALUE : x.rsl())
+                        .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed()))
+                .map(x -> toExpiryMonitoringItem(x, openActionsByKey))
+                .toList();
+    }
+
+    /**
+     * Paginated Monitoring View API for Expiry ≤180 Days — Monitoring View.
+     */
+    @Transactional(readOnly = true)
+    public ExpiryMonitoringPageDto expiryMonitoringPage(Filter f, String bandParam, int page, int size) {
+        Thresholds t = settings.thresholds();
+        int safePage = Math.max(0, page);
+        int safeSize = size <= 0 ? 25 : Math.min(size, 1000);
+        String normBand = normalizeExpiryBand(bandParam, t.expiryDays());
+        String catScope = (f != null && !Filter.all(f.cat())) ? f.cat().trim() : "All";
+
+        List<ExpiryMonitoringItemDto> allMatching = expiryMonitoringItems(f, normBand);
+        long totalElements = allMatching.size();
+        double totalValue = allMatching.stream().mapToDouble(ExpiryMonitoringItemDto::value).sum();
+        int totalPages = totalElements == 0 ? 0 : (int) Math.ceil((double) totalElements / safeSize);
+        int fromIdx = (int) Math.min((long) safePage * safeSize, totalElements);
+        int toIdx = (int) Math.min((long) fromIdx + safeSize, totalElements);
+        List<ExpiryMonitoringItemDto> pageContent = allMatching.subList(fromIdx, toIdx);
+
+        return new ExpiryMonitoringPageDto(
+                pageContent,
+                pageContent,
+                safePage,
+                safeSize,
+                totalElements,
+                totalElements,
+                totalPages,
+                totalValue,
+                totalValue,
+                normBand,
+                catScope
+        );
+    }
+
+    /**
+     * Comprehensive Expiry Monitoring Summary API:
+     * - Total Expiry <= 180 Days (value & batch count)
+     * - Already Expired (value & batch count)
+     * - <= 30 Days Left (value & batch count)
+     * - 31-90 Days Left (value & batch count)
+     * - 91-180 Days Left (value & batch count)
+     * - Without Action Plan (count & total value)
+     * - Overall record counts (total, visible, hidden/inactive-plant)
+     * - Paginated Monitoring View records (sorted by remainingDays ascending).
+     */
+    @Transactional(readOnly = true)
+    public ExpiryMonitoringSummaryResponseDto expirySummary(Filter f, String bandParam, int page, int size) {
+        if (f != null && f.bu() != null && !Filter.all(f.bu())) {
+            current.requireBuScope(f.bu());
+        }
+        if (f != null && f.plant() != null && !Filter.all(f.plant())) {
+            current.requireScope(f.plant());
+        }
+        Thresholds t = settings.thresholds();
+        Set<String> visible = current.visiblePlants();
+        Set<String> inactive = current.inactivePlants();
+        Set<String> allowed = current.allowedPlants();
+        MasterLookup.Ctx ctx = lookup.ctx();
+
+        String normBand = normalizeExpiryBand(bandParam, t.expiryDays());
+        String catScope = (f != null && !Filter.all(f.cat())) ? f.cat().trim() : "All";
+
+        List<InventoryItem> allRows = repo.findAll();
+        long totalDatabaseRecords = allRows.size();
+        long hiddenRecords = 0;
+        List<CalcItem> activeScopeItems = new ArrayList<>();
+
+        for (InventoryItem item : allRows) {
+            String p = item.getPlant();
+            boolean inUserAllowedScope = (allowed == null || allowed.contains(p));
+            if (inactive.contains(p)) {
+                if (inUserAllowedScope) {
+                    hiddenRecords++;
+                }
+            } else if (visible.contains(p) || allowed == null) {
+                activeScopeItems.add(calc.calc(item, t, ctx));
+            }
+        }
+
+        Filter scopeOnlyFilter = (f == null) ? null : new Filter(f.bu(), f.plant(), null, null, null, null, null, null, null, null);
+        long totalRecords = activeScopeItems.stream()
+                .filter(x -> scopeOnlyFilter == null || scopeOnlyFilter.test(x))
+                .count();
+
+        List<CalcItem> filteredItems = activeScopeItems.stream()
+                .filter(x -> f == null || f.test(x))
+                .toList();
+        long visibleRecords = filteredItems.size();
+
+        Map<String, ActionItem> openActionsByKey = new HashMap<>();
+        for (ActionItem a : actions.findAll()) {
+            if (!"Closed".equals(a.getStage()) && a.getItemKey() != null && !a.getItemKey().isBlank()) {
+                openActionsByKey.putIfAbsent(a.getItemKey(), a);
+            }
+        }
+
+        // All items in the expiry monitoring window (remainingDays <= expiryThresholdDays, including already expired < 0)
+        List<CalcItem> windowItems = filteredItems.stream()
+                .filter(x -> x.rsl() != null && x.rsl() <= t.expiryDays())
+                .toList();
+
+        long totalExpCount = windowItems.size();
+        double totalExpVal = 0.0;
+
+        long expiredCount = 0L;
+        double expiredVal = 0.0;
+
+        long le30Count = 0L;
+        double le30Val = 0.0;
+
+        long d31To90Count = 0L;
+        double d31To90Val = 0.0;
+
+        long d91To180Count = 0L;
+        double d91To180Val = 0.0;
+
+        long noActionCount = 0L;
+        double noActionVal = 0.0;
+
+        String band91Name = "91–" + t.expiryDays();
+
+        for (CalcItem x : windowItems) {
+            double v = x.value();
+            totalExpVal += v;
+            String b = x.band();
+            if ("Expired".equals(b)) {
+                expiredCount++;
+                expiredVal += v;
+            } else if ("≤30".equals(b)) {
+                le30Count++;
+                le30Val += v;
+            } else if ("31–90".equals(b)) {
+                d31To90Count++;
+                d31To90Val += v;
+            } else if (band91Name.equals(b)) {
+                d91To180Count++;
+                d91To180Val += v;
+            }
+            if (x.itemKey() == null || !openActionsByKey.containsKey(x.itemKey())) {
+                noActionCount++;
+                noActionVal += v;
+            }
+        }
+
+        double totPct = totalExpVal > 0 ? 100.0 : 0.0;
+        double expdPct = totalExpVal > 0 ? (expiredVal * 100.0) / totalExpVal : 0.0;
+        double le30Pct = totalExpVal > 0 ? (le30Val * 100.0) / totalExpVal : 0.0;
+        double d31Pct = totalExpVal > 0 ? (d31To90Val * 100.0) / totalExpVal : 0.0;
+        double d91Pct = totalExpVal > 0 ? (d91To180Val * 100.0) / totalExpVal : 0.0;
+        double noActPct = totalExpVal > 0 ? (noActionVal * 100.0) / totalExpVal : 0.0;
+
+        ExpiryBandSummaryDto totalExpiry180 = new ExpiryBandSummaryDto(
+                "All", "All", "ALL", "Total expiry ≤" + t.expiryDays() + " days",
+                -1, -1, totalExpCount, totalExpCount, totalExpCount, totalExpVal, totalExpVal, totalExpVal, totPct, totPct
+        );
+        ExpiryBandSummaryDto alreadyExpired = new ExpiryBandSummaryDto(
+                "Expired", "Expired", "EXPIRED", "Already expired",
+                0, 0, expiredCount, expiredCount, expiredCount, expiredVal, expiredVal, expiredVal, expdPct, expdPct
+        );
+        ExpiryBandSummaryDto within30Days = new ExpiryBandSummaryDto(
+                "≤30", "≤30", "0_30", "≤30 days left",
+                1, 1, le30Count, le30Count, le30Count, le30Val, le30Val, le30Val, le30Pct, le30Pct
+        );
+        ExpiryBandSummaryDto within31To90Days = new ExpiryBandSummaryDto(
+                "31–90", "31–90", "31_90", "31–90 days left",
+                2, 2, d31To90Count, d31To90Count, d31To90Count, d31To90Val, d31To90Val, d31To90Val, d31Pct, d31Pct
+        );
+        ExpiryBandSummaryDto within91To180Days = new ExpiryBandSummaryDto(
+                band91Name, band91Name, "91_180", band91Name + " days left",
+                3, 3, d91To180Count, d91To180Count, d91To180Count, d91To180Val, d91To180Val, d91To180Val, d91Pct, d91Pct
+        );
+
+        // Apply active shelf-life band filter to compute monitoring view items & "Without action plan" in current band scope
+        List<ExpiryMonitoringItemDto> matchingMonitoringItems = windowItems.stream()
+                .filter(x -> matchesExpiryBand(x, normBand, t.expiryDays(), openActionsByKey))
+                .sorted(Comparator.comparingInt((CalcItem x) -> x.rsl() == null ? Integer.MAX_VALUE : x.rsl())
+                        .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed()))
+                .map(x -> toExpiryMonitoringItem(x, openActionsByKey))
+                .toList();
+
+        long scopedNoActionCount = matchingMonitoringItems.stream().filter(x -> !x.hasActionPlan()).count();
+        double scopedNoActionVal = matchingMonitoringItems.stream().filter(x -> !x.hasActionPlan()).mapToDouble(ExpiryMonitoringItemDto::value).sum();
+        double scopedNoActPct = totalExpVal > 0 ? (scopedNoActionVal * 100.0) / totalExpVal : noActPct;
+
+        ExpiryBandSummaryDto withoutActionPlan = new ExpiryBandSummaryDto(
+                "WITHOUT_ACTION", "WITHOUT_ACTION", "WITHOUT_ACTION", "Without action plan",
+                4, 4, scopedNoActionCount, scopedNoActionCount, scopedNoActionCount,
+                scopedNoActionVal, scopedNoActionVal, scopedNoActionVal, scopedNoActPct, scopedNoActPct
+        );
+
+        long monitoringBatchCount = matchingMonitoringItems.size();
+        double monitoringTotalValue = matchingMonitoringItems.stream().mapToDouble(ExpiryMonitoringItemDto::value).sum();
+
+        int safePage = Math.max(0, page);
+        int safeSize = size <= 0 ? 25 : Math.min(size, 1000);
+        int totalPages = monitoringBatchCount == 0 ? 0 : (int) Math.ceil((double) monitoringBatchCount / safeSize);
+        int fromIdx = (int) Math.min((long) safePage * safeSize, monitoringBatchCount);
+        int toIdx = (int) Math.min((long) fromIdx + safeSize, monitoringBatchCount);
+        List<ExpiryMonitoringItemDto> pageContent = matchingMonitoringItems.subList(fromIdx, toIdx);
+
+        ExpiryMonitoringPageDto monitoringPage = new ExpiryMonitoringPageDto(
+                pageContent,
+                pageContent,
+                safePage,
+                safeSize,
+                monitoringBatchCount,
+                monitoringBatchCount,
+                totalPages,
+                monitoringTotalValue,
+                monitoringTotalValue,
+                normBand,
+                catScope
+        );
+
+        long uBatches = filteredItems.stream().filter(x -> x.unrestrictedQty() > 0).count();
+        long qBatches = filteredItems.stream().filter(x -> x.qualityQty() > 0).count();
+        long bBatches = filteredItems.stream().filter(x -> x.blockedQty() > 0).count();
+
+        String recordCountText = hiddenRecords > 0
+                ? String.format("%d of %d records · %d hidden (inactive plant)", visibleRecords, totalRecords, hiddenRecords)
+                : String.format("%d of %d records", visibleRecords, totalRecords);
+
+        InventoryRecordCountsDto recordCounts = new InventoryRecordCountsDto(
+                totalRecords,
+                visibleRecords,
+                hiddenRecords,
+                totalDatabaseRecords,
+                inactive.size(),
+                recordCountText,
+                uBatches,
+                qBatches,
+                bBatches
+        );
+
+        String buScope = (f != null && !Filter.all(f.bu())) ? f.bu().trim() : "All";
+        String plantScope = (f != null && !Filter.all(f.plant())) ? f.plant().trim() : "All";
+        String level = !"All".equals(plantScope) ? "Plant" : (!"All".equals(buScope) ? "BU" : "Organization");
+        String orgName = settings.get("companyName", "Unichem Laboratories");
+        String orgShort = settings.get("companyShort", "Unichem");
+        String syncSource = settings.get("syncSource", "SAP");
+        String scopeTitle = !"All".equals(plantScope) ? plantScope : (!"All".equals(buScope) ? buScope + " BU" : orgName);
+
+        return new ExpiryMonitoringSummaryResponseDto(
+                orgName,
+                orgShort,
+                scopeTitle,
+                level,
+                buScope,
+                plantScope,
+                syncSource,
+                t.expiryDays(),
+                normBand,
+                catScope,
+                totalDatabaseRecords,
+                totalRecords,
+                visibleRecords,
+                hiddenRecords,
+                hiddenRecords,
+                recordCountText,
+                recordCounts,
+                monitoringBatchCount,
+                monitoringTotalValue,
+                totalExpiry180,
+                alreadyExpired,
+                within30Days,
+                within31To90Days,
+                within91To180Days,
+                withoutActionPlan,
+                List.of(alreadyExpired, within30Days, within31To90Days, within91To180Days),
+                monitoringPage
+        );
+    }
+
+    // ---------- Consumables Module Aggregation, ABC Classification, KPIs & Paginated Items ----------
+
+    public static final Map<String, String> DEPT_SCOPE = Map.of(
+            "Production", "Consumables used for production operations",
+            "Engineering", "Mechanical, electrical, instrumentation, utility & maintenance consumables",
+            "QC", "Consumables used for QC / laboratory activities",
+            "EHS", "Consumables used for Environment, Health & Safety activities",
+            "Other", "Consumables not falling under the above four departments"
+    );
+
+    public static String normalizeConsumableStatus(String raw) {
+        if (raw == null || raw.isBlank() || "All".equalsIgnoreCase(raw.trim())) {
+            return "All";
+        }
+        String s = raw.trim();
+        String u = s.toUpperCase().replace('_', '-').replace(" ", "-");
+        return switch (u) {
+            case "NORMAL" -> "Normal";
+            case "AGING" -> "Aging";
+            case "LONG-LYING", "LONGLYING" -> "Long Lying";
+            case "NON-MOVING", "NONMOVING" -> "Non-Moving";
+            case "IDLE" -> "Idle";
+            case "LL365", "LL" -> "LL365";
+            case "A90", ">90" -> "A90";
+            case "A180", ">180" -> "A180";
+            default -> s;
+        };
+    }
+
+    public static boolean matchesConsumableStatus(CalcItem x, String normalizedStatus, Thresholds t) {
+        if (normalizedStatus == null || "All".equalsIgnoreCase(normalizedStatus)) return true;
+        return switch (normalizedStatus) {
+            case "Normal" -> "Normal".equalsIgnoreCase(x.consStatus());
+            case "Aging" -> "Aging".equalsIgnoreCase(x.consStatus());
+            case "Long Lying" -> "Long Lying".equalsIgnoreCase(x.consStatus());
+            case "Non-Moving" -> "Non-Moving".equalsIgnoreCase(x.consStatus());
+            case "Idle" -> "Long Lying".equalsIgnoreCase(x.consStatus()) || "Non-Moving".equalsIgnoreCase(x.consStatus());
+            case "LL365" -> x.age() != null && x.age() > t.longLyingDays();
+            case "A90" -> x.age() != null && x.age() > 90;
+            case "A180" -> x.age() != null && x.age() > 180;
+            default -> normalizedStatus.equalsIgnoreCase(x.consStatus());
+        };
+    }
+
+    public static boolean matchesConsumableValueBand(CalcItem x, String vb, Thresholds t) {
+        if (vb == null || vb.isBlank() || "All".equalsIgnoreCase(vb.trim())) return true;
+        String u = vb.trim().toUpperCase();
+        return switch (u) {
+            case "HV", "HIGH", "HIGH_VALUE" -> x.value() >= t.highValue();
+            case "L1", ">=1L" -> x.value() >= 100_000.0;
+            case "K25", "25K_1L" -> x.value() >= 25_000.0 && x.value() < 100_000.0;
+            case "LOW", "<25K" -> x.value() < 25_000.0;
+            default -> true;
+        };
+    }
+
+    /**
+     * Converts the Consumables minimum value parameter.
+     * The Consumables screen input is in ₹ thousand (e.g. 50 -> ₹50,000).
+     */
+    public static double resolveConsumableMinValueRupees(Double minValueThousand, Double rawMinValue) {
+        if (minValueThousand != null && minValueThousand > 0) {
+            return minValueThousand * 1000.0;
+        }
+        if (rawMinValue != null && rawMinValue > 0) {
+            // If caller passed a small number (< 1000) via minValue on the consumables endpoint, treat as ₹ thousand;
+            // if already converted (>= 1000), use as-is.
+            return rawMinValue < 1000.0 ? rawMinValue * 1000.0 : rawMinValue;
+        }
+        return 0.0;
+    }
+
+    /**
+     * Computes Pareto ABC classification ('A' = top 70% cumulative value, 'B' = next 20% [70%–90%], 'C' = last 10%)
+     * for the given consumable base items.
+     */
+    public static Map<Long, String> computeAbcClassification(List<CalcItem> baseItems) {
+        double totalVal = baseItems.stream().mapToDouble(CalcItem::value).sum();
+        Map<Long, String> abcMap = new HashMap<>(baseItems.size() * 2);
+        List<CalcItem> sortedByVal = new ArrayList<>(baseItems);
+        sortedByVal.sort(Comparator.comparingDouble(CalcItem::value).reversed());
+        double running = 0.0;
+        for (CalcItem x : sortedByVal) {
+            double before = running;
+            running += x.value();
+            String cls;
+            if (totalVal <= 0) {
+                cls = "C";
+            } else if (before / totalVal < 0.70) {
+                cls = "A";
+            } else if (before / totalVal < 0.90) {
+                cls = "B";
+            } else {
+                cls = "C";
+            }
+            if (x.id() != null) {
+                abcMap.put(x.id(), cls);
+            }
+        }
+        return abcMap;
+    }
+
+    public static Comparator<CalcItem> consumableComparator(String sortParam) {
+        String s = (sortParam == null || sortParam.isBlank()) ? "age" : sortParam.trim().toLowerCase();
+        return switch (s) {
+            case "age_asc", "age_newest", "newest" ->
+                    Comparator.comparingInt((CalcItem x) -> x.age() == null ? Integer.MAX_VALUE : x.age())
+                            .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed());
+            case "value", "value_desc", "stock_value_desc", "high_to_low" ->
+                    Comparator.comparingDouble(CalcItem::value).reversed()
+                            .thenComparing(Comparator.comparingInt((CalcItem x) -> x.age() == null ? -1 : x.age()).reversed());
+            case "value_asc", "stock_value_asc", "low_to_high" ->
+                    Comparator.comparingDouble(CalcItem::value)
+                            .thenComparing(Comparator.comparingInt((CalcItem x) -> x.age() == null ? -1 : x.age()).reversed());
+            case "unit", "unit_desc", "unit_cost_desc" ->
+                    Comparator.comparingDouble(CalcItem::unitCost).reversed();
+            case "unit_asc", "unit_cost_asc" ->
+                    Comparator.comparingDouble(CalcItem::unitCost);
+            case "idle", "dsi", "dsi_desc", "days_since_issue_desc" ->
+                    Comparator.comparingInt((CalcItem x) -> x.dsi() != null ? x.dsi() : (x.idle() != null ? x.idle() : -1)).reversed()
+                            .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed());
+            case "dsi_asc", "idle_asc", "days_since_issue_asc" ->
+                    Comparator.comparingInt((CalcItem x) -> x.dsi() != null ? x.dsi() : (x.idle() != null ? x.idle() : Integer.MAX_VALUE))
+                            .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed());
+            default -> // "age", "age_desc", "age_oldest", "oldest"
+                    Comparator.comparingInt((CalcItem x) -> x.age() == null ? -1 : x.age()).reversed()
+                            .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed());
+        };
+    }
+
+    private ConsumableItemDto toConsumableItemDto(
+            CalcItem x,
+            String abcClass,
+            Map<String, ActionItem> openActionsByKey) {
+        ActionItem openAct = (x.itemKey() != null && openActionsByKey != null) ? openActionsByKey.get(x.itemKey()) : null;
+        boolean hasOpenAction = openAct != null;
+        String actionPlan = openAct != null ? (openAct.getPlan() != null && !openAct.getPlan().isBlank() ? openAct.getPlan() : openAct.getActionType()) : null;
+        String respFn = openAct != null ? openAct.getFunctionName() : null;
+        String respPerson = openAct != null ? openAct.getPerson() : null;
+        String responsible = null;
+        if (openAct != null) {
+            if (respFn != null && !respFn.isBlank() && respPerson != null && !respPerson.isBlank()) {
+                responsible = respFn + " · " + respPerson;
+            } else if (respPerson != null && !respPerson.isBlank()) {
+                responsible = respPerson;
+            } else if (respFn != null && !respFn.isBlank()) {
+                responsible = respFn;
+            }
+        }
+        String actionDisplay = actionPlan != null ? actionPlan : (x.remarks() != null && !x.remarks().isBlank() ? x.remarks() : null);
+        String statusStr = (x.statuses() == null || x.statuses().isEmpty()) ? "Unrestricted" : String.join("/", x.statuses());
+        String dept = (x.dept() == null || x.dept().isBlank()) ? "Other" : x.dept();
+        String cls = (abcClass == null || abcClass.isBlank()) ? "C" : abcClass;
+
+        return new ConsumableItemDto(
+                x.id(),
+                x.itemKey(),
+                x.bu(),
+                x.plant(),
+                x.name(),
+                x.name(),
+                x.name(),
+                x.code(),
+                x.code(),
+                x.matType(),
+                x.matType(),
+                dept,
+                dept,
+                x.subCat(),
+                x.subCat(),
+                x.storageLoc(),
+                x.batch(),
+                x.uom(),
+                x.qty(),
+                x.qty(),
+                x.unrestrictedQty(),
+                x.qualityQty(),
+                x.blockedQty(),
+                x.unitCost(),
+                x.value(),
+                x.value(),
+                x.uVal(),
+                x.qVal(),
+                x.bVal(),
+                x.statuses(),
+                statusStr,
+                cls,
+                x.receiptDate(),
+                x.receiptDate(),
+                x.lying(),
+                x.lying(),
+                x.age(),
+                x.age(),
+                x.bucket(),
+                x.lastIssueDate(),
+                x.dsi(),
+                x.dsi(),
+                x.idle(),
+                x.movement(),
+                x.consStatus(),
+                x.consStatus(),
+                x.flags(),
+                x.score(),
+                x.prio(),
+                actionDisplay,
+                actionPlan,
+                responsible,
+                respFn,
+                respPerson,
+                openAct != null ? openAct.getTargetDate() : null,
+                openAct != null ? openAct.getId() : null,
+                openAct != null ? openAct.getStage() : null,
+                hasOpenAction,
+                x.remarks()
+        );
+    }
+
+    /**
+     * Returns all filtered & sorted ConsumableItemDto records (for CSV/Excel export or pagination).
+     */
+    @Transactional(readOnly = true)
+    public List<ConsumableItemDto> consumableItems(
+            Filter topFilter,
+            String itemDept,
+            String consStatusParam,
+            String valueBandParam,
+            Double minValueThousandParam,
+            String abcClassParam,
+            String showTopParam,
+            String sortByParam) {
+        ConsumablesSummaryResponseDto summary = consumablesSummary(
+                topFilter, itemDept, consStatusParam, valueBandParam, minValueThousandParam,
+                abcClassParam, showTopParam, sortByParam, 0, Integer.MAX_VALUE
+        );
+        return summary.itemPage().content();
+    }
+
+    /**
+     * Paginated Item-Level Consumable Inventory API.
+     */
+    @Transactional(readOnly = true)
+    public ConsumablePageDto consumablesPage(
+            Filter topFilter,
+            String itemDept,
+            String consStatusParam,
+            String valueBandParam,
+            Double minValueThousandParam,
+            String abcClassParam,
+            String showTopParam,
+            String sortByParam,
+            int page,
+            int size) {
+        return consumablesSummary(
+                topFilter, itemDept, consStatusParam, valueBandParam, minValueThousandParam,
+                abcClassParam, showTopParam, sortByParam, page, size
+        ).itemPage();
+    }
+
+    /**
+     * Comprehensive Consumables Summary, Department Summary, KPIs & Paginated Items API.
+     */
+    @Transactional(readOnly = true)
+    public ConsumablesSummaryResponseDto consumablesSummary(
+            Filter topFilter,
+            String itemDept,
+            String consStatusParam,
+            String valueBandParam,
+            Double minValueThousandParam,
+            String abcClassParam,
+            String showTopParam,
+            String sortByParam,
+            int page,
+            int size) {
+        if (topFilter != null && topFilter.bu() != null && !Filter.all(topFilter.bu())) {
+            current.requireBuScope(topFilter.bu());
+        }
+        if (topFilter != null && topFilter.plant() != null && !Filter.all(topFilter.plant())) {
+            current.requireScope(topFilter.plant());
+        }
+        Thresholds t = settings.thresholds();
+        Set<String> visible = current.visiblePlants();
+        Set<String> inactive = current.inactivePlants();
+        Set<String> allowed = current.allowedPlants();
+        MasterLookup.Ctx ctx = lookup.ctx();
+
+        List<InventoryItem> allRows = repo.findAll();
+        long totalDatabaseRecords = allRows.size();
+        long hiddenRecords = 0;
+        List<CalcItem> activeScopeItems = new ArrayList<>();
+
+        for (InventoryItem item : allRows) {
+            String p = item.getPlant();
+            boolean inUserAllowedScope = (allowed == null || allowed.contains(p));
+            if (inactive.contains(p)) {
+                if (inUserAllowedScope) {
+                    hiddenRecords++;
+                }
+            } else if (visible.contains(p) || allowed == null) {
+                activeScopeItems.add(calc.calc(item, t, ctx));
+            }
+        }
+
+        Filter scopeOnlyFilter = (topFilter == null) ? null : new Filter(topFilter.bu(), topFilter.plant(), null, null, null, null, null, null, null, null);
+        long totalRecords = activeScopeItems.stream()
+                .filter(x -> scopeOnlyFilter == null || scopeOnlyFilter.test(x))
+                .count();
+
+        // Top filter bar match (BU, Plant, Category, Stock Status, Department, Storage Loc, Search, Date range)
+        // Note: minValue on Consumables is handled separately in ₹ thousand so we pass null minValue to topBarFilter
+        Filter topBarFilter = (topFilter == null)
+                ? null
+                : new Filter(topFilter.bu(), topFilter.plant(), topFilter.cat(), topFilter.status(), topFilter.dept(),
+                        topFilter.loc(), topFilter.q(), null, topFilter.from(), topFilter.to());
+
+        List<CalcItem> filteredAll = activeScopeItems.stream()
+                .filter(x -> topBarFilter == null || topBarFilter.test(x))
+                .toList();
+        long visibleRecords = filteredAll.size();
+
+        // All Consumables matching the top filter bar
+        List<CalcItem> consAll = filteredAll.stream()
+                .filter(x -> "Consumable".equalsIgnoreCase(x.matType()))
+                .toList();
+
+        // 1. Department Summary & Department KPI Cards (for Production, Engineering, QC, EHS, Other)
+        List<ConsumableDepartmentSummaryDto> deptSummaries = new ArrayList<>(DEPTS.size());
+        long allConsCount = consAll.size();
+        double allConsQty = 0.0;
+        double allConsVal = 0.0;
+        long allIdleCount = 0L;
+        long allA90N = 0L;
+        double allA90V = 0.0;
+        long allA180N = 0L;
+        double allA180V = 0.0;
+        long allLlN = 0L;
+        double allLlV = 0.0;
+        long allNmN = 0L;
+        double allNmV = 0.0;
+
+        for (String dp : DEPTS) {
+            List<CalcItem> r = consAll.stream()
+                    .filter(x -> dp.equalsIgnoreCase(x.dept() == null || x.dept().isBlank() ? "Other" : x.dept()))
+                    .toList();
+            long n = r.size();
+            double q = 0.0;
+            double v = 0.0;
+            long a90N = 0L;
+            double a90V = 0.0;
+            long a180N = 0L;
+            double a180V = 0.0;
+            long llN = 0L;
+            double llV = 0.0;
+            long nmN = 0L;
+            double nmV = 0.0;
+            long idleN = 0L;
+
+            for (CalcItem x : r) {
+                double val = x.value();
+                q += x.qty();
+                v += val;
+                int age = x.age() != null ? x.age() : 0;
+                if (age > 90) {
+                    a90N++;
+                    a90V += val;
+                }
+                if (age > 180) {
+                    a180N++;
+                    a180V += val;
+                }
+                boolean isLl = age > t.longLyingDays();
+                if (isLl) {
+                    llN++;
+                    llV += val;
+                }
+                boolean isNm = "Non-Moving".equalsIgnoreCase(x.consStatus());
+                if (isNm) {
+                    nmN++;
+                    nmV += val;
+                }
+                // Matches frontend deptSummary idle count & card badge
+                if ("Long Lying".equalsIgnoreCase(x.consStatus()) || isNm || isLl) {
+                    idleN++;
+                }
+            }
+
+            // Note: in frontend inventory.component.ts line 426, idle = ll.length + nm.length;
+            // and in deptCards line 543, idle = r.filter(x => x.consStatus === 'Long Lying' || x.consStatus === 'Non-Moving').length.
+            // Using (Long Lying or Non-Moving) ensures each item is counted at most once, while llN + nmN is also consistent when statuses are mutually exclusive in CalcService.
+            long cardIdle = llN + nmN;
+
+            String label = "QC".equalsIgnoreCase(dp) ? "Quality Control (QC)" : dp;
+            String scopeDesc = DEPT_SCOPE.getOrDefault(dp, "");
+
+            deptSummaries.add(new ConsumableDepartmentSummaryDto(
+                    dp, dp, label, scopeDesc,
+                    n, n, q, q, v, v,
+                    cardIdle, cardIdle,
+                    a90N, a90N, a90V, a90V,
+                    a180N, a180N, a180V, a180V,
+                    llN, llN, llV, llV,
+                    nmN, nmN, nmV
+            ));
+
+            allConsQty += q;
+            allConsVal += v;
+            allIdleCount += cardIdle;
+            allA90N += a90N;
+            allA90V += a90V;
+            allA180N += a180N;
+            allA180V += a180V;
+            allLlN += llN;
+            allLlV += llV;
+            allNmN += nmN;
+            allNmV += nmV;
+        }
+
+        ConsumableDepartmentSummaryDto allDepartmentsCard = new ConsumableDepartmentSummaryDto(
+                "All", "All", "All departments", "All consumable departments",
+                allConsCount, allConsCount, allConsQty, allConsQty, allConsVal, allConsVal,
+                allIdleCount, allIdleCount,
+                allA90N, allA90N, allA90V, allA90V,
+                allA180N, allA180N, allA180V, allA180V,
+                allLlN, allLlN, allLlV, allLlV,
+                allNmN, allNmN, allNmV
+        );
+
+        // 2. Item-Level Base Scope (consBase: filtered by selected Department and Consumable Status)
+        String effectiveDept = (itemDept != null && !itemDept.isBlank() && !"All".equalsIgnoreCase(itemDept.trim()))
+                ? itemDept.trim()
+                : ((topFilter != null && !Filter.all(topFilter.dept())) ? topFilter.dept().trim() : "All");
+        String normConsStatus = normalizeConsumableStatus(consStatusParam);
+
+        List<CalcItem> consBase = consAll.stream()
+                .filter(x -> "All".equalsIgnoreCase(effectiveDept)
+                        || effectiveDept.equalsIgnoreCase(x.dept() == null || x.dept().isBlank() ? "Other" : x.dept()))
+                .filter(x -> matchesConsumableStatus(x, normConsStatus, t))
+                .toList();
+
+        // 3. ABC Pareto Classification on consBase
+        Map<Long, String> abcMap = computeAbcClassification(consBase);
+
+        // Value band counts & ABC counts on consBase
+        Map<String, Long> vbCounts = new LinkedHashMap<>();
+        vbCounts.put("All", (long) consBase.size());
+        vbCounts.put("HV", consBase.stream().filter(x -> matchesConsumableValueBand(x, "HV", t)).count());
+        vbCounts.put("L1", consBase.stream().filter(x -> matchesConsumableValueBand(x, "L1", t)).count());
+        vbCounts.put("K25", consBase.stream().filter(x -> matchesConsumableValueBand(x, "K25", t)).count());
+        vbCounts.put("LOW", consBase.stream().filter(x -> matchesConsumableValueBand(x, "LOW", t)).count());
+
+        long countA = consBase.stream().filter(x -> "A".equals(abcMap.get(x.id()))).count();
+        long countB = consBase.stream().filter(x -> "B".equals(abcMap.get(x.id()))).count();
+        long countC = consBase.stream().filter(x -> "C".equals(abcMap.get(x.id()))).count();
+        Map<String, Long> abcCounts = new LinkedHashMap<>();
+        abcCounts.put("A", countA);
+        abcCounts.put("B", countB);
+        abcCounts.put("C", countC);
+
+        // 4. Apply Value Band (vb), Minimum Value (minv in ₹ thousand -> ₹), ABC Class (abc), and Sort By (sort)
+        String effectiveVb = (valueBandParam == null || valueBandParam.isBlank()) ? "All" : valueBandParam.trim();
+        double minValRupees = resolveConsumableMinValueRupees(minValueThousandParam, topFilter != null ? topFilter.minValue() : null);
+        String effectiveAbc = (abcClassParam == null || abcClassParam.isBlank()) ? "All" : abcClassParam.trim().toUpperCase();
+        String effectiveSort = (sortByParam == null || sortByParam.isBlank()) ? "age" : sortByParam.trim();
+
+        List<CalcItem> preTopList = consBase.stream()
+                .filter(x -> matchesConsumableValueBand(x, effectiveVb, t))
+                .filter(x -> minValRupees <= 0 || x.value() >= minValRupees)
+                .filter(x -> "ALL".equalsIgnoreCase(effectiveAbc) || effectiveAbc.equalsIgnoreCase(abcMap.getOrDefault(x.id(), "C")))
+                .sorted(consumableComparator(effectiveSort))
+                .toList();
+
+        // 5. Apply "Show" (top = All, 10, 25, 50)
+        String effectiveShow = (showTopParam == null || showTopParam.isBlank()) ? "All" : showTopParam.trim();
+        int topLimit = 0;
+        if (!"All".equalsIgnoreCase(effectiveShow)) {
+            try {
+                topLimit = Integer.parseInt(effectiveShow);
+            } catch (NumberFormatException ignored) {
+                topLimit = 0;
+            }
+        }
+        List<CalcItem> postTopList = (topLimit > 0 && topLimit < preTopList.size())
+                ? preTopList.subList(0, topLimit)
+                : preTopList;
+
+        // 6. Compute KPI Summary (Showing, High-Value Items, Class A Pareto, Idle High-Cost)
+        double baseVal = consBase.stream().mapToDouble(CalcItem::value).sum();
+        double shownVal = postTopList.stream().mapToDouble(CalcItem::value).sum();
+        double shownPctExact = baseVal > 0 ? (shownVal * 100.0) / baseVal : 0.0;
+        long shownPctRound = Math.round(shownPctExact);
+
+        List<CalcItem> hvItems = consBase.stream().filter(x -> x.value() >= t.highValue()).toList();
+        double hvVal = hvItems.stream().mapToDouble(CalcItem::value).sum();
+        double hvPctExact = baseVal > 0 ? (hvVal * 100.0) / baseVal : 0.0;
+        long hvPctRound = Math.round(hvPctExact);
+
+        List<CalcItem> aItems = consBase.stream().filter(x -> "A".equals(abcMap.get(x.id()))).toList();
+        double aVal = aItems.stream().mapToDouble(CalcItem::value).sum();
+        double aPctExact = baseVal > 0 ? (aVal * 100.0) / baseVal : 0.0;
+        long aPctRound = Math.round(aPctExact);
+
+        List<CalcItem> idleAItems = aItems.stream()
+                .filter(x -> "Non-Moving".equalsIgnoreCase(x.consStatus()) || "Long Lying".equalsIgnoreCase(x.consStatus()))
+                .toList();
+        double idleAVal = idleAItems.stream().mapToDouble(CalcItem::value).sum();
+
+        ConsumableKpiSummaryDto kpiSummary = new ConsumableKpiSummaryDto(
+                postTopList.size(),
+                postTopList.size(),
+                preTopList.size(),
+                preTopList.size(),
+                consBase.size(),
+                consBase.size(),
+                shownVal,
+                shownVal,
+                baseVal,
+                shownPctExact,
+                shownPctRound,
+                hvItems.size(),
+                hvItems.size(),
+                hvVal,
+                hvVal,
+                hvPctExact,
+                hvPctRound,
+                countA,
+                countA,
+                countB,
+                countB,
+                countC,
+                countC,
+                aVal,
+                aPctExact,
+                aPctRound,
+                idleAItems.size(),
+                idleAItems.size(),
+                idleAVal,
+                idleAVal,
+                vbCounts,
+                abcCounts
+        );
+
+        // 7. Enrich with open ActionItem data and Paginate
+        Map<String, ActionItem> openActionsByKey = new HashMap<>();
+        for (ActionItem a : actions.findAll()) {
+            if (!"Closed".equals(a.getStage()) && a.getItemKey() != null && !a.getItemKey().isBlank()) {
+                openActionsByKey.putIfAbsent(a.getItemKey(), a);
+            }
+        }
+
+        List<ConsumableItemDto> allEnrichedItems = postTopList.stream()
+                .map(x -> toConsumableItemDto(x, abcMap.getOrDefault(x.id(), "C"), openActionsByKey))
+                .toList();
+
+        long totalElements = allEnrichedItems.size();
+        int safePage = Math.max(0, page);
+        int safeSize = size <= 0 ? 25 : size;
+        int totalPages = totalElements == 0 ? 0 : (int) Math.ceil((double) totalElements / safeSize);
+        int fromIdx = (int) Math.min((long) safePage * safeSize, totalElements);
+        int toIdx = (int) Math.min((long) fromIdx + safeSize, totalElements);
+        List<ConsumableItemDto> pageContent = allEnrichedItems.subList(fromIdx, toIdx);
+
+        ConsumablePageDto itemPage = new ConsumablePageDto(
+                pageContent,
+                pageContent,
+                safePage,
+                safePage,
+                safeSize,
+                safeSize,
+                totalElements,
+                totalPages,
+                shownVal,
+                effectiveDept,
+                normConsStatus,
+                effectiveVb,
+                effectiveAbc,
+                effectiveShow,
+                effectiveSort,
+                kpiSummary
+        );
+
+        long uBatches = filteredAll.stream().filter(x -> x.unrestrictedQty() > 0).count();
+        long qBatches = filteredAll.stream().filter(x -> x.qualityQty() > 0).count();
+        long bBatches = filteredAll.stream().filter(x -> x.blockedQty() > 0).count();
+
+        String recordCountText = hiddenRecords > 0
+                ? String.format("%d of %d records · %d hidden (inactive plant)", visibleRecords, totalRecords, hiddenRecords)
+                : String.format("%d of %d records", visibleRecords, totalRecords);
+
+        InventoryRecordCountsDto recordCounts = new InventoryRecordCountsDto(
+                totalRecords,
+                visibleRecords,
+                hiddenRecords,
+                totalDatabaseRecords,
+                inactive.size(),
+                recordCountText,
+                uBatches,
+                qBatches,
+                bBatches
+        );
+
+        String buScope = (topFilter != null && !Filter.all(topFilter.bu())) ? topFilter.bu().trim() : "All";
+        String plantScope = (topFilter != null && !Filter.all(topFilter.plant())) ? topFilter.plant().trim() : "All";
+        String level = !"All".equals(plantScope) ? "Plant" : (!"All".equals(buScope) ? "BU" : "Organization");
+        String orgName = settings.get("companyName", "Unichem Laboratories");
+        String orgShort = settings.get("companyShort", "Unichem");
+        String syncSource = settings.get("syncSource", "SAP");
+        String scopeTitle = !"All".equals(plantScope) ? plantScope : (!"All".equals(buScope) ? buScope + " BU" : orgName);
+
+        return new ConsumablesSummaryResponseDto(
+                orgName,
+                orgShort,
+                scopeTitle,
+                level,
+                buScope,
+                plantScope,
+                syncSource,
+                t.consAgingDays(),
+                t.longLyingDays(),
+                t.nonMovingDays(),
+                t.highValue(),
+                totalDatabaseRecords,
+                totalRecords,
+                visibleRecords,
+                hiddenRecords,
+                hiddenRecords,
+                recordCountText,
+                recordCounts,
+                allConsCount,
+                allConsVal,
+                allDepartmentsCard,
+                deptSummaries,
+                kpiSummary,
+                itemPage
         );
     }
 

@@ -34,6 +34,20 @@ public interface InventoryItemRepository extends JpaRepository<InventoryItem, Lo
     long countByPlantNotIn(@Param("plants") Collection<String> plants);
 
     @Query("""
+            SELECT COALESCE(i.buCode, 'Unknown'),
+                   COUNT(i),
+                   COALESCE(SUM((COALESCE(i.unrestrictedQty, 0) + COALESCE(i.qualityQty, 0) + COALESCE(i.blockedQty, 0)) * COALESCE(i.unitCost, 0)), 0),
+                   COALESCE(SUM(COALESCE(i.unrestrictedQty, 0) * COALESCE(i.unitCost, 0)), 0),
+                   COALESCE(SUM(COALESCE(i.qualityQty, 0) * COALESCE(i.unitCost, 0)), 0),
+                   COALESCE(SUM(COALESCE(i.blockedQty, 0) * COALESCE(i.unitCost, 0)), 0),
+                   COALESCE(SUM(CASE WHEN i.matType = 'Consumable' THEN (COALESCE(i.unrestrictedQty, 0) + COALESCE(i.qualityQty, 0) + COALESCE(i.blockedQty, 0)) * COALESCE(i.unitCost, 0) ELSE 0 END), 0)
+            FROM InventoryItem i
+            WHERE i.plant IN :plants
+            GROUP BY i.buCode
+            """)
+    List<Object[]> aggregateByBusinessUnitForPlants(@Param("plants") Collection<String> plants);
+
+    @Query("""
             SELECT COALESCE(i.matType, 'Raw Material'),
                    COUNT(DISTINCT i.code),
                    COUNT(i),

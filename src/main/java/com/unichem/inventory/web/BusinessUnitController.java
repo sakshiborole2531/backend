@@ -1,15 +1,17 @@
 package com.unichem.inventory.web;
 
 import com.unichem.inventory.dto.Dtos.*;
+import com.unichem.inventory.service.AnalyticsService;
 import com.unichem.inventory.service.MasterService;
 import com.unichem.inventory.service.SettingsService;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDate;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,10 +22,67 @@ import java.util.Map;
  */
 @RestController
 @RequestMapping("/api")
-@RequiredArgsConstructor
 public class BusinessUnitController {
     private final MasterService masters;
     private final SettingsService settings;
+    private final AnalyticsService analytics;
+
+    @Autowired
+    public BusinessUnitController(
+            MasterService masters,
+            SettingsService settings,
+            @Autowired(required = false) AnalyticsService analytics) {
+        this.masters = masters;
+        this.settings = settings;
+        this.analytics = analytics;
+    }
+
+    public BusinessUnitController(MasterService masters, SettingsService settings) {
+        this(masters, settings, null);
+    }
+
+    /**
+     * Dynamic Business Unit-wise Comparison dashboard endpoint.
+     * GET /api/dashboard/business-unit-comparison
+     */
+    @GetMapping("/dashboard/business-unit-comparison")
+    @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<BusinessUnitComparisonResponseDto> getBusinessUnitComparison(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) Long businessUnitId,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        String effectiveCat = (cat != null && !cat.isBlank()) ? cat : category;
+        String effectiveStatus = (status != null && !status.isBlank()) ? status : stockStatus;
+        String effectiveDept = (dept != null && !dept.isBlank()) ? dept : department;
+        String effectiveQ = (q != null && !q.isBlank()) ? q : search;
+        return ResponseEntity.ok(analytics.businessUnitComparison(
+                InventoryController.filter(
+                        bu,
+                        plant,
+                        effectiveCat,
+                        effectiveStatus,
+                        effectiveDept,
+                        loc,
+                        effectiveQ,
+                        minValue,
+                        from,
+                        to
+                ),
+                businessUnitId
+        ));
+    }
 
     /**
      * A. Get all Business Units

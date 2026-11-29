@@ -1,5 +1,10 @@
 package com.unichem.inventory.web;
 
+import com.unichem.inventory.dto.Dtos.BusinessUnitComparisonResponseDto;
+import com.unichem.inventory.dto.Dtos.FifoFefoComplianceDto;
+import com.unichem.inventory.dto.Dtos.IdentificationPrioritizationResponseDto;
+import com.unichem.inventory.dto.Dtos.OwnershipActionClosureDashboardDto;
+import com.unichem.inventory.dto.Dtos.PriorityExceptionPageDto;
 import com.unichem.inventory.dto.Dtos.ReportFilterRequest;
 import com.unichem.inventory.dto.Dtos.ReportSummaryResponseDto;
 import com.unichem.inventory.service.*;
@@ -50,12 +55,204 @@ public class ReportController {
         this(analytics, snapshots, export, current, audit, null);
     }
 
+    private static String pick(String primary, String alias) {
+        return (primary != null && !primary.isBlank()) ? primary : alias;
+    }
+
     @GetMapping("/dashboard") @PreAuthorize("hasAuthority('view.inventory')")
     public Map<String, Object> dashboard(@RequestParam(required = false) String bu, @RequestParam(required = false) String plant,
                                          @RequestParam(required = false) String cat, @RequestParam(required = false) String status,
                                          @RequestParam(required = false) String dept, @RequestParam(required = false) String loc,
                                          @RequestParam(required = false) String q, @RequestParam(required = false) Double minValue, @RequestParam(required = false) LocalDate from, @RequestParam(required = false) LocalDate to) {
         return analytics.dashboard(InventoryController.filter(bu, plant, cat, status, dept, loc, q, minValue, from, to));
+    }
+
+    @GetMapping({"/identification-prioritization", "/prioritization"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<IdentificationPrioritizationResponseDto> identificationPrioritization(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String prio,
+            @RequestParam(required = false) String priority,
+            @RequestParam(required = false) String alertType,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size) {
+        return ResponseEntity.ok(analytics.identificationPrioritization(
+                InventoryController.filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                pick(prio, priority),
+                alertType,
+                page,
+                size
+        ));
+    }
+
+    @GetMapping({"/priority-exceptions", "/exceptions"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<PriorityExceptionPageDto> priorityExceptions(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String prio,
+            @RequestParam(required = false) String priority,
+            @RequestParam(required = false) String alertType,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size) {
+        return ResponseEntity.ok(analytics.priorityExceptionsPage(
+                InventoryController.filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                pick(prio, priority),
+                alertType,
+                page,
+                size
+        ));
+    }
+
+    @GetMapping({"/fifo-fefo", "/fefo"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<FifoFefoComplianceDto> fifoFefoCompliance(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        return ResponseEntity.ok(analytics.identificationPrioritization(
+                InventoryController.filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                null,
+                null,
+                0,
+                10
+        ).fifoFefoCompliance());
+    }
+
+    @GetMapping({"/ownership-action-closure", "/ownership-dashboard", "/pipeline"})
+    @PreAuthorize("hasAnyAuthority('view.inventory','view.actions')")
+    public ResponseEntity<OwnershipActionClosureDashboardDto> ownershipActionClosure(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) Integer limit) {
+        return ResponseEntity.ok(analytics.ownershipActionClosureDashboard(
+                InventoryController.filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                limit
+        ));
+    }
+
+    @GetMapping({"/business-unit-comparison", "/bu-comparison"})
+    @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<BusinessUnitComparisonResponseDto> businessUnitComparison(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) Long businessUnitId,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        return ResponseEntity.ok(analytics.businessUnitComparison(
+                InventoryController.filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                businessUnitId
+        ));
     }
 
     @GetMapping("/matrix") @PreAuthorize("hasAuthority('view.inventory')")

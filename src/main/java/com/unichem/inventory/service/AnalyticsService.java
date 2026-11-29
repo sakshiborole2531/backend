@@ -4,6 +4,7 @@ import com.unichem.inventory.domain.ActionItem;
 import com.unichem.inventory.domain.BusinessUnit;
 import com.unichem.inventory.domain.Plant;
 import com.unichem.inventory.dto.CalcItem;
+import com.unichem.inventory.dto.Dtos.*;
 import com.unichem.inventory.dto.Thresholds;
 import com.unichem.inventory.repo.BusinessUnitRepository;
 import com.unichem.inventory.repo.PlantRepository;
@@ -35,8 +36,8 @@ public class AnalyticsService {
 
     public Map<String, Object> agg(List<CalcItem> list, Thresholds t) {
         Map<String, Object> m = new LinkedHashMap<>();
-        int totalBatches = list.size();
-        long materialsCount = list.stream().map(CalcItem::code).distinct().count();
+        int totalBatches = distinctBatchCount(list);
+        long materialsCount = list.stream().map(CalcItem::code).filter(Objects::nonNull).distinct().count();
         long uN = list.stream().filter(x -> x.unrestrictedQty() > 0).count();
         long qN = list.stream().filter(x -> x.qualityQty() > 0).count();
         long bN = list.stream().filter(x -> x.blockedQty() > 0).count();
@@ -81,10 +82,31 @@ public class AnalyticsService {
         m.put("exc", exc.size());
         m.put("exceptionBatchCount", exc.size());
         m.put("excV", sum(exc, CalcItem::value));
-        m.put("p1", exc.stream().filter(x -> "P1".equals(x.prio())).count());
-        m.put("p2", exc.stream().filter(x -> "P2".equals(x.prio())).count());
-        m.put("p3", exc.stream().filter(x -> "P3".equals(x.prio())).count());
+        List<CalcItem> p1Items = exc.stream().filter(x -> "P1".equals(x.prio())).toList();
+        List<CalcItem> p2Items = exc.stream().filter(x -> "P2".equals(x.prio())).toList();
+        List<CalcItem> p3Items = exc.stream().filter(x -> "P3".equals(x.prio())).toList();
+        m.put("p1", (long) p1Items.size());
+        m.put("p1Value", sum(p1Items, CalcItem::value));
+        m.put("p2", (long) p2Items.size());
+        m.put("p2Value", sum(p2Items, CalcItem::value));
+        m.put("p3", (long) p3Items.size());
+        m.put("p3Value", sum(p3Items, CalcItem::value));
         return m;
+    }
+
+    /** Distinct batch count matching itemKey (plant|code|batch) so duplicate rows never double-count. */
+    private static int distinctBatchCount(List<CalcItem> list) {
+        if (list == null || list.isEmpty()) return 0;
+        Set<String> keys = new HashSet<>(list.size() * 2);
+        int fallback = 0;
+        for (CalcItem x : list) {
+            if (x.itemKey() != null && !x.itemKey().isBlank()) {
+                keys.add(x.itemKey());
+            } else {
+                fallback++;
+            }
+        }
+        return keys.size() + fallback;
     }
 
     /** FIFO / FEFO: a batch fails when a later-expiring (or later-received) batch of the same material was issued after it was received. */
@@ -134,19 +156,28 @@ public class AnalyticsService {
         List<Map<String, Object>> kids = new ArrayList<>();
         Set<String> visible = current.visiblePlants();
         List<Plant> plantList = plants.findAllByOrderBySortOrderAscNameAsc().stream().filter(p -> visible.contains(p.getName())).toList();
+        List<BusinessUnit> activeBus = bus.findByActiveTrueOrderByOrderAsc();
+        Map<String, BusinessUnit> buByCode = new LinkedHashMap<>();
+        for (BusinessUnit b : activeBus) {
+            if (b.isActive()) buByCode.put(b.getCode(), b);
+        }
+        double overallVal = ((Number) totalsMap.get("v")).doubleValue();
         if ("org".equals(level)) {
-            List<String> buCodes = new ArrayList<>();
-            List<BusinessUnit> activeBus = bus.findByActiveTrueOrderByOrderAsc();
-            for (BusinessUnit b : activeBus) {
-                if (b.isActive() && !buCodes.contains(b.getCode())) buCodes.add(b.getCode());
-            }
+            List<String> buCodes = new ArrayList<>(buByCode.keySet());
             plantList.stream().map(Plant::getBuCode).distinct().forEach(b -> {
                 if (!buCodes.contains(b)) buCodes.add(b);
             });
             buCodes.forEach(b -> {
                 String sub = plantList.stream().filter(p -> p.getBuCode().equals(b)).map(Plant::getName).collect(Collectors.joining(" · "));
                 if (sub.isEmpty()) sub = "No active plants";
-                kids.add(kid(b, "bu", sub, d.stream().filter(x -> b.equals(x.bu())).toList(), acts.stream().filter(a -> b.equals(a.getBuCode())).toList(), t));
+                Map<String, Object> k = kid(b, "bu", sub, d.stream().filter(x -> b.equals(x.bu())).toList(), acts.stream().filter(a -> b.equals(a.getBuCode())).toList(), t);
+                BusinessUnit bm = buByCode.get(b);
+                k.put("businessUnitId", bm != null ? bm.getId() : null);
+                k.put("businessUnitCode", b);
+                k.put("businessUnitName", bm != null && bm.getName() != null ? bm.getName() : b);
+                double kidVal = ((Number) ((Map<?, ?>) k.get("agg")).get("v")).doubleValue();
+                k.put("share", overallVal > 0 ? (kidVal * 100.0) / overallVal : 0.0);
+                kids.add(k);
             });
         } else if ("bu".equals(level)) {
             plantList.stream().filter(p -> p.getBuCode().equals(bu)).forEach(p -> kids.add(kid(p.getName(), "unit",
@@ -169,6 +200,11 @@ public class AnalyticsService {
             kids.sort(Comparator.comparingDouble((Map<String, Object> k) -> (double) ((Map<?, ?>) k.get("agg")).get("v")).reversed());
         }
         out.put("children", kids);
+
+        // Business Unit-wise Comparison data (shared across dashboard & /api/dashboard/business-unit-comparison)
+        BusinessUnitComparisonResponseDto buComp = buildBusinessUnitComparison(d, acts, plantList, buByCode, totalsMap, f, null, t);
+        out.put("businessUnitComparison", buComp.businessUnits());
+        out.put("businessUnitComparisonTotal", buComp.total());
 
         // Visibility — category × stock status (with batchCount per category and per status)
         out.put("byCategory", MAT_TYPES.stream().map(c -> {
@@ -231,42 +267,48 @@ public class AnalyticsService {
         }).toList());
 
         // Identification & prioritization
-        Set<String> openKeys = acts.stream().filter(a -> !"Closed".equals(a.getStage())).map(ActionItem::getItemKey).filter(Objects::nonNull).collect(Collectors.toSet());
-        List<Map<String, Object>> alerts = new ArrayList<>();
-        alert(alerts, "Expired / expiry ≤30 days", "Critical", d, x -> x.rsl() != null && x.rsl() <= 30, "expiry");
-        alert(alerts, "Blocked batches", "Critical", d, x -> x.blockedQty() > 0, "blocked");
-        alert(alerts, "High-value + aged", "High", d, x -> x.age() != null && x.age() > t.agingDays() && x.value() >= t.highValue(), "hvaged");
-        alert(alerts, "Blocked / restricted + aged", "High", d, x -> x.age() != null && x.age() > t.agingDays() && x.restricted(), "braged");
-        alert(alerts, "Aged > " + t.agingDays() + " days", "Medium", d, x -> x.age() != null && x.age() > t.agingDays(), "aged");
-        alert(alerts, "Non-moving / long-lying consumables", "Medium", d, x -> "Non-Moving".equals(x.consStatus()) || "Long Lying".equals(x.consStatus()), "idle");
-        alert(alerts, "FIFO / FEFO exceptions", "Monitor", d, x -> "FAIL".equals(fefo.get(x.id())), "fefo");
-        out.put("alerts", alerts);
-        out.put("topExceptions", d.stream().filter(x -> !x.realFlags().isEmpty()).sorted(Comparator.comparingInt(CalcItem::score).reversed()).limit(10)
-                .map(x -> { Map<String, Object> m = new LinkedHashMap<>(); m.put("item", x); m.put("owned", openKeys.contains(x.itemKey())); return m; }).toList());
-        long ok = d.stream().filter(x -> "OK".equals(fefo.get(x.id()))).count(), fail = d.stream().filter(x -> "FAIL".equals(fefo.get(x.id()))).count();
-        out.put("fefo", Map.of("ok", ok, "fail", fail, "na", d.size() - ok - fail, "pct", ok + fail == 0 ? 100.0 : ok * 100.0 / (ok + fail)));
+        Map<String, ActionItem> openActionsByKey = new HashMap<>();
+        for (ActionItem a : acts) {
+            if (!"Closed".equals(a.getStage()) && a.getItemKey() != null && !a.getItemKey().isBlank()) {
+                openActionsByKey.putIfAbsent(a.getItemKey(), a);
+            }
+        }
+        Set<String> openKeys = openActionsByKey.keySet();
+
+        List<AlertExceptionSummaryDto> alertDtos = buildAlertSummaries(d, t, fefo);
+        out.put("alerts", alertDtos);
+
+        List<PriorityLevelSummaryDto> prioritySummary = buildPrioritySummaries(d);
+        out.put("prioritySummary", prioritySummary);
+
+        List<PriorityExceptionItemDto> allPriorityExceptions = d.stream()
+                .filter(x -> !x.realFlags().isEmpty())
+                .sorted(Comparator.comparingInt(CalcItem::score).reversed()
+                        .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed()))
+                .map(x -> toPriorityExceptionItem(x, t, fefo, openActionsByKey, level))
+                .toList();
+
+        List<PriorityExceptionItemDto> top10 = allPriorityExceptions.stream().limit(10).toList();
+        out.put("topExceptions", top10);
+        out.put("priorityExceptions", new PriorityExceptionPageDto(
+                top10, top10, 0, 0, 10, 10, allPriorityExceptions.size(),
+                allPriorityExceptions.isEmpty() ? 0 : (int) Math.ceil(allPriorityExceptions.size() / 10.0),
+                allPriorityExceptions.stream().mapToDouble(PriorityExceptionItemDto::value).sum(),
+                "All", "All"
+        ));
+
+        FifoFefoComplianceDto fefoDto = buildFifoFefoCompliance(d, fefo);
+        out.put("fefo", fefoDto);
+        out.put("fifoFefoCompliance", fefoDto);
 
         // Ownership → Action → Closure pipeline
-        long awaiting = d.stream().filter(x -> !x.realFlags().isEmpty() && !openKeys.contains(x.itemKey())).count()
-                + acts.stream().filter(a -> "Prioritized".equals(a.getStage())).count();
-        long closed = acts.stream().filter(a -> "Closed".equals(a.getStage())).count();
-        String month = LocalDate.now().toString().substring(0, 7);
-        Map<String, Object> pipe = new LinkedHashMap<>();
-        pipe.put("awaiting", awaiting);
-        pipe.put("owned", acts.stream().filter(a -> "Owned".equals(a.getStage())).count());
-        pipe.put("inAction", acts.stream().filter(a -> "In Action".equals(a.getStage())).count());
-        pipe.put("overdue", acts.stream().filter(ActionService::overdue).count());
-        pipe.put("closedMtd", acts.stream().filter(a -> "Closed".equals(a.getStage()) && a.getClosedDate() != null && a.getClosedDate().toString().startsWith(month)).count());
-        pipe.put("closureRate", acts.isEmpty() ? 0 : Math.round(closed * 100.0 / acts.size()));
-        pipe.put("open", acts.stream().filter(a -> !"Closed".equals(a.getStage())).count());
-        out.put("pipeline", pipe);
-        Map<String, long[]> byFn = new TreeMap<>();
-        for (ActionItem a : acts) {
-            long[] c = byFn.computeIfAbsent(a.getFunctionName(), k -> new long[3]);
-            if ("Closed".equals(a.getStage())) c[2]++; else { c[0]++; if (ActionService.overdue(a)) c[1]++; }
-        }
-        out.put("byFunction", byFn.entrySet().stream().map(e -> Map.of("fn", e.getKey(), "open", e.getValue()[0], "overdue", e.getValue()[1], "closed", e.getValue()[2])).toList());
-        out.put("upcoming", acts.stream().filter(a -> !"Closed".equals(a.getStage())).limit(6).map(actions::view).toList());
+        OwnershipActionClosureDashboardDto oac = buildOwnershipActionClosure(d, acts, level, bu, plant, 6);
+        out.put("pipeline", oac.summary());
+        out.put("ownershipSummary", oac.summary());
+        out.put("byFunction", oac.ownershipByFunction());
+        out.put("ownershipByFunction", oac.ownershipByFunction());
+        out.put("upcoming", oac.upcomingActions());
+        out.put("upcomingActions", oac.upcomingActions());
         out.put("fefoStatus", fefo);
         return out;
     }
@@ -279,9 +321,548 @@ public class AnalyticsService {
         return m;
     }
 
-    private void alert(List<Map<String, Object>> out, String label, String sev, List<CalcItem> d, Predicate<CalcItem> p, String key) {
+    // ---------------- Identification & Prioritization APIs ----------------
+
+    private List<AlertExceptionSummaryDto> buildAlertSummaries(List<CalcItem> d, Thresholds t, Map<Long, String> fefo) {
+        List<AlertExceptionSummaryDto> list = new ArrayList<>(7);
+        addAlertDto(list, "EXPIRED_30", "expiry", "Expired / expiry ≤30 days", "Critical", d, x -> x.rsl() != null && x.rsl() <= 30);
+        addAlertDto(list, "BLOCKED", "blocked", "Blocked batches", "Critical", d, x -> x.blockedQty() > 0);
+        addAlertDto(list, "HIGH_VALUE_AGED", "hvaged", "High-value + aged", "High", d, x -> x.age() != null && x.age() > t.agingDays() && x.value() >= t.highValue());
+        addAlertDto(list, "BLOCKED_RESTRICTED_AGED", "braged", "Blocked / restricted + aged", "High", d, x -> x.age() != null && x.age() > t.agingDays() && x.restricted());
+        addAlertDto(list, "AGED_OVER_180", "aged", "Aged > " + t.agingDays() + " days", "Medium", d, x -> x.age() != null && x.age() > t.agingDays());
+        addAlertDto(list, "IDLE_CONSUMABLES", "idle", "Non-moving / long-lying consumables", "Medium", d, x -> "Non-Moving".equals(x.consStatus()) || "Long Lying".equals(x.consStatus()));
+        addAlertDto(list, "FIFO_FEFO", "fefo", "FIFO / FEFO exceptions", "Monitor", d, x -> "FAIL".equals(fefo.get(x.id())));
+        return list;
+    }
+
+    private void addAlertDto(
+            List<AlertExceptionSummaryDto> out,
+            String alertType,
+            String key,
+            String title,
+            String severity,
+            List<CalcItem> d,
+            Predicate<CalcItem> p) {
         List<CalcItem> l = d.stream().filter(p).toList();
-        out.add(Map.of("label", label, "severity", sev, "n", l.size(), "v", sum(l, CalcItem::value), "key", key));
+        long n = l.size();
+        double v = sum(l, CalcItem::value);
+        out.add(new AlertExceptionSummaryDto(alertType, key, title, title, n, n, v, v, severity.toUpperCase(), severity));
+    }
+
+    private List<PriorityLevelSummaryDto> buildPrioritySummaries(List<CalcItem> d) {
+        List<CalcItem> exc = d.stream().filter(x -> !x.realFlags().isEmpty()).toList();
+        List<PriorityLevelSummaryDto> list = new ArrayList<>(3);
+        for (String p : List.of("P1", "P2", "P3")) {
+            List<CalcItem> matching = exc.stream().filter(x -> p.equals(x.prio())).toList();
+            long cnt = matching.size();
+            double val = sum(matching, CalcItem::value);
+            list.add(new PriorityLevelSummaryDto(p, cnt, cnt, val, val));
+        }
+        return list;
+    }
+
+    private FifoFefoComplianceDto buildFifoFefoCompliance(List<CalcItem> d, Map<Long, String> fefo) {
+        long ok = 0L;
+        long fail = 0L;
+        double failVal = 0.0;
+        for (CalcItem x : d) {
+            String st = fefo.getOrDefault(x.id(), "NA");
+            if ("OK".equals(st)) {
+                ok++;
+            } else if ("FAIL".equals(st)) {
+                fail++;
+                failVal += x.value();
+            }
+        }
+        long na = d.size() - ok - fail;
+        long totalApplicable = ok + fail;
+        double pct = totalApplicable == 0 ? 100.0 : (ok * 100.0) / totalApplicable;
+        return new FifoFefoComplianceDto(
+                pct, pct, ok, ok, fail, fail, na, na, totalApplicable, d.size(), failVal, 95.0
+        );
+    }
+
+    public static boolean matchesAlertFilter(CalcItem x, String alertParam, Thresholds t, Map<Long, String> fefo) {
+        if (alertParam == null || alertParam.isBlank() || "All".equalsIgnoreCase(alertParam.trim())) {
+            return true;
+        }
+        String a = alertParam.trim().toUpperCase().replace('-', '_');
+        return switch (a) {
+            case "EXPIRY", "EXPIRED_30", "EXPIRED" -> x.rsl() != null && x.rsl() <= 30;
+            case "BLOCKED" -> x.blockedQty() > 0;
+            case "HVAGED", "HIGH_VALUE_AGED" -> x.age() != null && x.age() > t.agingDays() && x.value() >= t.highValue();
+            case "BRAGED", "BLOCKED_RESTRICTED_AGED" -> x.age() != null && x.age() > t.agingDays() && x.restricted();
+            case "AGED", "AGED_OVER_180" -> x.age() != null && x.age() > t.agingDays();
+            case "IDLE", "IDLE_CONSUMABLES" -> "Non-Moving".equals(x.consStatus()) || "Long Lying".equals(x.consStatus());
+            case "FEFO", "FIFO", "FIFO_FEFO" -> fefo != null && "FAIL".equals(fefo.get(x.id()));
+            default -> true;
+        };
+    }
+
+    private PriorityExceptionItemDto toPriorityExceptionItem(
+            CalcItem x,
+            Thresholds t,
+            Map<Long, String> fefo,
+            Map<String, ActionItem> openActionsByKey,
+            String level) {
+        List<String> rFlags = new ArrayList<>(x.realFlags());
+        String fefoSt = fefo != null ? fefo.getOrDefault(x.id(), "NA") : "NA";
+        boolean isFefoFail = "FAIL".equals(fefoSt);
+
+        List<String> labels = new ArrayList<>();
+        for (String fl : rFlags) {
+            labels.add(CalcService.flagLabel(fl, t));
+        }
+        if (x.flags() != null && x.flags().contains("HV") && x.age() != null && x.age() > t.agingDays()) {
+            // High-value aged category
+            if (!labels.contains("High-value aged")) {
+                labels.add("High-value aged");
+            }
+        }
+        if (isFefoFail) {
+            String fefoLabel = x.expiryDate() != null ? "FEFO exception" : "FIFO exception";
+            labels.add(fefoLabel);
+        }
+
+        String primaryFlag = !rFlags.isEmpty() ? rFlags.get(0) : (isFefoFail ? (x.expiryDate() != null ? "FEFO" : "FIFO") : "NONE");
+        String primaryLabel = !rFlags.isEmpty()
+                ? CalcService.flagLabel(rFlags.get(0), t)
+                : (!labels.isEmpty() ? labels.get(0) : "None");
+
+        // Additional exceptions count matches existing Angular UI: realFlags.length > 1 ? (realFlags.length - 1) : 0
+        int totalReal = !rFlags.isEmpty() ? rFlags.size() : labels.size();
+        int additionalCount = Math.max(0, totalReal - 1);
+        String exceptionDisplay = additionalCount > 0 ? (primaryLabel + " +" + additionalCount) : primaryLabel;
+
+        ActionItem openAct = (x.itemKey() != null && openActionsByKey != null) ? openActionsByKey.get(x.itemKey()) : null;
+        boolean owned = openAct != null;
+        String ownerFn = openAct != null ? openAct.getFunctionName() : null;
+        String ownerPerson = openAct != null ? openAct.getPerson() : null;
+        String owner = null;
+        if (openAct != null) {
+            if (ownerFn != null && !ownerFn.isBlank() && ownerPerson != null && !ownerPerson.isBlank()) {
+                owner = ownerFn + " · " + ownerPerson;
+            } else if (ownerFn != null && !ownerFn.isBlank()) {
+                owner = ownerFn;
+            } else if (ownerPerson != null && !ownerPerson.isBlank()) {
+                owner = ownerPerson;
+            } else {
+                owner = "Owned";
+            }
+        }
+
+        String suggestedFn = ActionService.defaultFn(x);
+        String[] suggested = ActionService.suggest(x);
+        String unitDisplay = "unit".equalsIgnoreCase(level)
+                ? (x.storageLoc() != null && !x.storageLoc().isBlank() ? x.storageLoc() : x.plant())
+                : x.plant();
+        String effectivePrio = x.prio() != null ? x.prio() : (isFefoFail ? "P3" : null);
+
+        return new PriorityExceptionItemDto(
+                x.id(),
+                x.itemKey(),
+                effectivePrio,
+                effectivePrio,
+                x.score(),
+                x.name(),
+                x.name(),
+                x.code(),
+                x.code(),
+                x.batch(),
+                x.bu(),
+                unitDisplay,
+                x.plant(),
+                x.storageLoc(),
+                x.matType(),
+                x.matType(),
+                primaryLabel,
+                primaryFlag,
+                additionalCount,
+                additionalCount,
+                totalReal,
+                exceptionDisplay,
+                labels,
+                x.flags(),
+                rFlags,
+                x.value(),
+                x.qty(),
+                x.uom(),
+                x.age(),
+                x.rsl(),
+                fefoSt,
+                owner,
+                ownerFn != null ? ownerFn : owner,
+                ownerFn,
+                ownerPerson,
+                openAct != null ? openAct.getId() : null,
+                openAct != null ? openAct.getPlan() : null,
+                openAct != null ? openAct.getStage() : null,
+                openAct != null ? openAct.getTargetDate() : null,
+                owned,
+                suggestedFn,
+                suggested[0],
+                suggested[1],
+                x
+        );
+    }
+
+    /**
+     * Paginated Priority Exceptions endpoint supporting filtering by priority (P1, P2, P3, All)
+     * and alertType (expiry, blocked, hvaged, braged, aged, idle, fefo, All).
+     */
+    @Transactional(readOnly = true)
+    public PriorityExceptionPageDto priorityExceptionsPage(
+            InventoryService.Filter f,
+            String prioParam,
+            String alertTypeParam,
+            int page,
+            int size) {
+        return identificationPrioritization(f, prioParam, alertTypeParam, page, size).priorityExceptions();
+    }
+
+    /**
+     * Consolidated Identification & Prioritization dashboard response:
+     * - 7 Key Alerts & Exceptions (Expired/expiry <=30d, Blocked, High-value+aged, Blocked/restricted+aged, Aged >180d, Non-moving/long-lying consumables, FIFO/FEFO exceptions)
+     * - Priority Summary (P1, P2, P3 counts and values)
+     * - Paginated Priority Exceptions ranked by risk score & value, with owner/action linkage
+     * - FIFO / FEFO Compliance metrics (compliancePercentage, compliantCount, exceptionCount, notApplicableCount, totalApplicableCount).
+     */
+    @Transactional(readOnly = true)
+    public IdentificationPrioritizationResponseDto identificationPrioritization(
+            InventoryService.Filter f,
+            String prioParam,
+            String alertTypeParam,
+            int page,
+            int size) {
+        Thresholds t = settings.thresholds();
+        List<CalcItem> all = inventory.calculated(null);
+        List<CalcItem> d = (f == null) ? all : all.stream().filter(f::test).toList();
+        Map<Long, String> fefo = fefo(all);
+
+        String bu = (f == null || InventoryService.Filter.all(f.bu())) ? "All" : f.bu().trim();
+        String plant = (f == null || InventoryService.Filter.all(f.plant())) ? "All" : f.plant().trim();
+        String level = !"All".equals(plant) ? "unit" : (!"All".equals(bu) ? "bu" : "org");
+
+        List<ActionItem> acts = actions.visible().stream()
+                .filter(a -> "All".equals(bu) || bu.equalsIgnoreCase(a.getBuCode()))
+                .filter(a -> "All".equals(plant) || plant.equalsIgnoreCase(a.getPlant()))
+                .toList();
+
+        Map<String, ActionItem> openActionsByKey = new HashMap<>();
+        for (ActionItem a : acts) {
+            if (!"Closed".equals(a.getStage()) && a.getItemKey() != null && !a.getItemKey().isBlank()) {
+                openActionsByKey.putIfAbsent(a.getItemKey(), a);
+            }
+        }
+
+        List<AlertExceptionSummaryDto> alerts = buildAlertSummaries(d, t, fefo);
+        List<PriorityLevelSummaryDto> prioritySummary = buildPrioritySummaries(d);
+        FifoFefoComplianceDto fifoFefo = buildFifoFefoCompliance(d, fefo);
+
+        String normPrio = (prioParam == null || prioParam.isBlank() || "All".equalsIgnoreCase(prioParam.trim()))
+                ? "All"
+                : prioParam.trim().toUpperCase();
+        String normAlert = (alertTypeParam == null || alertTypeParam.isBlank() || "All".equalsIgnoreCase(alertTypeParam.trim()))
+                ? "All"
+                : alertTypeParam.trim();
+
+        boolean isFefoAlertFilter = "FEFO".equalsIgnoreCase(normAlert)
+                || "FIFO".equalsIgnoreCase(normAlert)
+                || "FIFO_FEFO".equalsIgnoreCase(normAlert);
+
+        List<PriorityExceptionItemDto> matchingExceptions = d.stream()
+                .filter(x -> !x.realFlags().isEmpty() || (isFefoAlertFilter && "FAIL".equals(fefo.get(x.id()))))
+                .filter(x -> "All".equals(normPrio) || normPrio.equalsIgnoreCase(x.prio()))
+                .filter(x -> matchesAlertFilter(x, normAlert, t, fefo))
+                .sorted(Comparator.comparingInt(CalcItem::score).reversed()
+                        .thenComparing(Comparator.comparingDouble(CalcItem::value).reversed()))
+                .map(x -> toPriorityExceptionItem(x, t, fefo, openActionsByKey, level))
+                .toList();
+
+        long totalElements = matchingExceptions.size();
+        double totalAtRiskVal = matchingExceptions.stream().mapToDouble(PriorityExceptionItemDto::value).sum();
+        int safePage = Math.max(0, page);
+        int safeSize = size <= 0 ? 10 : Math.min(size, 1000);
+        int totalPages = totalElements == 0 ? 0 : (int) Math.ceil((double) totalElements / safeSize);
+        int fromIdx = (int) Math.min((long) safePage * safeSize, totalElements);
+        int toIdx = (int) Math.min((long) fromIdx + safeSize, totalElements);
+        List<PriorityExceptionItemDto> pageContent = matchingExceptions.subList(fromIdx, toIdx);
+
+        PriorityExceptionPageDto exceptionPage = new PriorityExceptionPageDto(
+                pageContent,
+                pageContent,
+                safePage,
+                safePage,
+                safeSize,
+                safeSize,
+                totalElements,
+                totalPages,
+                totalAtRiskVal,
+                normPrio,
+                normAlert
+        );
+
+        List<PriorityExceptionItemDto> top10 = matchingExceptions.stream().limit(10).toList();
+
+        List<CalcItem> allExc = d.stream().filter(x -> !x.realFlags().isEmpty()).toList();
+        long totalExcCount = allExc.size();
+        double totalExcVal = sum(allExc, CalcItem::value);
+
+        PriorityLevelSummaryDto p1Sum = prioritySummary.get(0);
+        PriorityLevelSummaryDto p2Sum = prioritySummary.get(1);
+        PriorityLevelSummaryDto p3Sum = prioritySummary.get(2);
+
+        String orgName = settings.get("companyName", "Unichem Laboratories");
+        String orgShort = settings.get("companyShort", "Unichem");
+        String scopeTitle = !"All".equals(plant) ? plant : (!"All".equals(bu) ? bu + " BU" : orgName);
+
+        return new IdentificationPrioritizationResponseDto(
+                orgName,
+                orgShort,
+                scopeTitle,
+                level,
+                bu,
+                plant,
+                t,
+                totalExcCount,
+                totalExcVal,
+                p1Sum.count(),
+                p1Sum.value(),
+                p2Sum.count(),
+                p2Sum.value(),
+                p3Sum.count(),
+                p3Sum.value(),
+                alerts,
+                prioritySummary,
+                exceptionPage,
+                top10,
+                fifoFefo,
+                fifoFefo
+        );
+    }
+
+    // ---------------- Ownership -> Action -> Closure Dashboard APIs ----------------
+
+    /**
+     * Consolidated Ownership -> Action -> Closure dashboard endpoint.
+     */
+    @Transactional(readOnly = true)
+    public OwnershipActionClosureDashboardDto ownershipActionClosureDashboard(
+            InventoryService.Filter f,
+            Integer upcomingLimit) {
+        List<CalcItem> all = inventory.calculated(null);
+        List<CalcItem> d = (f == null) ? all : all.stream().filter(f::test).toList();
+        String bu = (f == null || InventoryService.Filter.all(f.bu())) ? "All" : f.bu().trim();
+        String plant = (f == null || InventoryService.Filter.all(f.plant())) ? "All" : f.plant().trim();
+        String level = !"All".equals(plant) ? "unit" : (!"All".equals(bu) ? "bu" : "org");
+
+        List<ActionItem> acts = actions.visible().stream()
+                .filter(a -> "All".equals(bu) || bu.equalsIgnoreCase(a.getBuCode()))
+                .filter(a -> "All".equals(plant) || plant.equalsIgnoreCase(a.getPlant()))
+                .toList();
+
+        return buildOwnershipActionClosure(d, acts, level, bu, plant, upcomingLimit);
+    }
+
+    private OwnershipActionClosureDashboardDto buildOwnershipActionClosure(
+            List<CalcItem> d,
+            List<ActionItem> acts,
+            String level,
+            String bu,
+            String plant,
+            Integer upcomingLimit) {
+        Set<String> openKeys = acts.stream()
+                .filter(a -> !"Closed".equals(a.getStage()))
+                .map(ActionItem::getItemKey)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+
+        // 1. Awaiting owner = flagged inventory items without an open action + actions in Prioritized stage (or without person/targetDate)
+        long unownedFlaggedItems = d.stream()
+                .filter(x -> !x.realFlags().isEmpty() && !openKeys.contains(x.itemKey()))
+                .count();
+        long prioritizedActions = acts.stream()
+                .filter(a -> "Prioritized".equals(a.getStage()))
+                .count();
+        long awaitingOwner = unownedFlaggedItems + prioritizedActions;
+
+        // 2. Owned, In Action, Overdue/Escalated, Due <=7d, Closed this month, Closure rate
+        LocalDate today = LocalDate.now();
+        LocalDate firstDayOfMonth = today.withDayOfMonth(1);
+        LocalDate firstDayOfNextMonth = firstDayOfMonth.plusMonths(1);
+
+        long ownedCount = 0L;
+        long inActionCount = 0L;
+        long overdueCount = 0L;
+        long due7Count = 0L;
+        long closedMtdCount = 0L;
+        long totalClosedCount = 0L;
+        long totalOpenCount = 0L;
+
+        Map<String, long[]> byFnMap = new TreeMap<>();
+
+        for (ActionItem a : acts) {
+            String stage = a.getStage();
+            String fn = (a.getFunctionName() != null && !a.getFunctionName().isBlank()) ? a.getFunctionName().trim() : "Unassigned";
+            long[] fnCounts = byFnMap.computeIfAbsent(fn, k -> new long[3]); // [open, overdue, closed]
+
+            if ("Closed".equals(stage)) {
+                totalClosedCount++;
+                fnCounts[2]++;
+                LocalDate cd = a.getClosedDate();
+                if (cd != null && !cd.isBefore(firstDayOfMonth) && cd.isBefore(firstDayOfNextMonth)) {
+                    closedMtdCount++;
+                }
+            } else {
+                totalOpenCount++;
+                fnCounts[0]++;
+                if ("Owned".equals(stage)) {
+                    ownedCount++;
+                } else if ("In Action".equals(stage)) {
+                    inActionCount++;
+                }
+                boolean isOverdue = ActionService.overdue(a);
+                if (isOverdue) {
+                    overdueCount++;
+                    fnCounts[1]++;
+                } else {
+                    Integer dl = ActionService.daysLeft(a);
+                    if (dl != null && dl >= 0 && dl <= 7) {
+                        due7Count++;
+                    }
+                }
+            }
+        }
+
+        long totalActions = acts.size();
+        double closureRateExact = totalActions == 0 ? 0.0 : (totalClosedCount * 100.0) / totalActions;
+        long closureRateRounded = totalActions == 0 ? 0L : Math.round(closureRateExact);
+
+        OwnershipActionClosureSummaryDto summary = new OwnershipActionClosureSummaryDto(
+                awaitingOwner,
+                awaitingOwner,
+                ownedCount,
+                inActionCount,
+                overdueCount,
+                overdueCount,
+                due7Count,
+                closedMtdCount,
+                closedMtdCount,
+                totalClosedCount,
+                totalClosedCount,
+                totalOpenCount,
+                totalOpenCount,
+                totalActions,
+                closureRateExact,
+                closureRateRounded
+        );
+
+        // 3. Ownership by Function (empty list when there are no actions)
+        List<OwnershipByFunctionDto> ownershipByFunction = new ArrayList<>(byFnMap.size());
+        for (Map.Entry<String, long[]> entry : byFnMap.entrySet()) {
+            String fnName = entry.getKey();
+            long open = entry.getValue()[0];
+            long od = entry.getValue()[1];
+            long cl = entry.getValue()[2];
+            long tot = open + cl;
+            // Workload / load = open actions for this function, and loadPercentage = share of total open actions
+            long load = open;
+            double loadPct = totalOpenCount > 0 ? (open * 100.0) / totalOpenCount : 0.0;
+            ownershipByFunction.add(new OwnershipByFunctionDto(
+                    fnName,
+                    fnName,
+                    fnName,
+                    open,
+                    od,
+                    cl,
+                    tot,
+                    load,
+                    loadPct
+            ));
+        }
+
+        // 4. Upcoming & Overdue Open Actions sorted by targetDate ASC
+        List<ActionItem> openActsSorted = acts.stream()
+                .filter(a -> !"Closed".equals(a.getStage()))
+                .sorted(Comparator.comparing((ActionItem a) -> a.getTargetDate() == null ? LocalDate.MAX : a.getTargetDate())
+                        .thenComparing(ActionItem::getId))
+                .toList();
+
+        if (upcomingLimit != null && upcomingLimit > 0 && openActsSorted.size() > upcomingLimit) {
+            openActsSorted = openActsSorted.subList(0, upcomingLimit);
+        }
+
+        List<UpcomingActionDto> upcomingList = new ArrayList<>(openActsSorted.size());
+        for (ActionItem a : openActsSorted) {
+            Map<String, Object> viewMap = actions.view(a);
+            Integer dl = (Integer) viewMap.get("daysLeft");
+            boolean isOverdue = Boolean.TRUE.equals(viewMap.get("overdue"));
+            String esc = (String) viewMap.get("escalation");
+            boolean canUpd = Boolean.TRUE.equals(viewMap.get("canUpdate"));
+            boolean canCls = Boolean.TRUE.equals(viewMap.get("canClose"));
+
+            boolean plantHeadEsc = dl != null && dl < -14;
+            String escLevel = plantHeadEsc ? "L2_PLANT_HEAD" : (isOverdue ? "L1_FUNCTION_HEAD" : (dl != null && dl <= 7 ? "DUE_WITHIN_7_DAYS" : "ON_TRACK"));
+            String statusLabel = plantHeadEsc ? "Escalated" : (isOverdue ? "Overdue" : (dl != null && dl <= 7 ? "Due <7d" : "Due"));
+
+            String fn = a.getFunctionName();
+            String person = a.getPerson();
+            String ownerDisplay = (fn != null && !fn.isBlank() && person != null && !person.isBlank())
+                    ? (fn + " · " + person)
+                    : (fn != null && !fn.isBlank() ? fn : (person != null ? person : "Unassigned"));
+
+            upcomingList.add(new UpcomingActionDto(
+                    a.getId(),
+                    a.getItemKey(),
+                    a.getBuCode(),
+                    a.getBuCode(),
+                    a.getPlant(),
+                    a.getCode(),
+                    a.getName(),
+                    a.getBatch(),
+                    a.getMatType(),
+                    a.getValueAtRaise(),
+                    a.getException(),
+                    a.getActionType(),
+                    a.getPlan(),
+                    a.getPlan(),
+                    a.getPriority(),
+                    fn,
+                    person,
+                    ownerDisplay,
+                    a.getCreatedDate(),
+                    a.getTargetDate(),
+                    a.getStage(),
+                    a.getRemarks(),
+                    dl,
+                    isOverdue,
+                    plantHeadEsc,
+                    escLevel,
+                    esc,
+                    statusLabel,
+                    canUpd,
+                    canCls
+            ));
+        }
+
+        String orgName = settings.get("companyName", "Unichem Laboratories");
+        String orgShort = settings.get("companyShort", "Unichem");
+        String scopeTitle = !"All".equals(plant) ? plant : (!"All".equals(bu) ? bu + " BU" : orgName);
+
+        return new OwnershipActionClosureDashboardDto(
+                orgName,
+                orgShort,
+                scopeTitle,
+                level,
+                bu,
+                plant,
+                summary,
+                summary,
+                ownershipByFunction,
+                ownershipByFunction,
+                upcomingList,
+                upcomingList
+        );
     }
 
     // ---------------- Matrix view ----------------
@@ -349,5 +930,215 @@ public class AnalyticsService {
 
     public static <K> Map<K, Double> groupSum(List<CalcItem> l, Function<CalcItem, K> k) {
         return l.stream().collect(Collectors.groupingBy(k, LinkedHashMap::new, Collectors.summingDouble(CalcItem::value)));
+    }
+
+    // ---------------- Business Unit-wise Comparison API ----------------
+
+    /**
+     * Dynamic Business Unit-wise Comparison endpoint reusing the exact same stock-status,
+     * aging, expiry, consumables, exception, and action-pipeline rules as the dashboard.
+     */
+    @Transactional(readOnly = true)
+    public BusinessUnitComparisonResponseDto businessUnitComparison(InventoryService.Filter f, Long businessUnitId) {
+        String resolvedBu = inventory.resolveBu(f != null ? f.bu() : null, businessUnitId);
+        InventoryService.Filter effectiveFilter = (f == null)
+                ? new InventoryService.Filter(resolvedBu, null, null, null, null, null, null, null, null, null)
+                : new InventoryService.Filter(resolvedBu, f.plant(), f.cat(), f.status(), f.dept(), f.loc(), f.q(), f.minValue(), f.from(), f.to());
+
+        Thresholds t = settings.thresholds();
+        List<CalcItem> d = inventory.calculated(effectiveFilter);
+
+        String bu = InventoryService.Filter.all(effectiveFilter.bu()) ? "All" : effectiveFilter.bu().trim();
+        String plant = InventoryService.Filter.all(effectiveFilter.plant()) ? "All" : effectiveFilter.plant().trim();
+
+        List<ActionItem> acts = actions.visible().stream()
+                .filter(a -> "All".equals(bu) || bu.equalsIgnoreCase(a.getBuCode()))
+                .filter(a -> "All".equals(plant) || plant.equalsIgnoreCase(a.getPlant()))
+                .toList();
+
+        Set<String> visible = current.visiblePlants();
+        List<Plant> plantList = plants.findAllByOrderBySortOrderAscNameAsc().stream()
+                .filter(p -> visible.contains(p.getName()))
+                .toList();
+        List<BusinessUnit> activeBus = bus.findByActiveTrueOrderByOrderAsc();
+        Map<String, BusinessUnit> buByCode = new LinkedHashMap<>();
+        for (BusinessUnit b : activeBus) {
+            if (b.isActive()) buByCode.put(b.getCode(), b);
+        }
+        Map<String, Object> totalsMap = agg(d, t);
+
+        return buildBusinessUnitComparison(d, acts, plantList, buByCode, totalsMap, effectiveFilter, businessUnitId, t);
+    }
+
+    private BusinessUnitComparisonResponseDto buildBusinessUnitComparison(
+            List<CalcItem> d,
+            List<ActionItem> acts,
+            List<Plant> plantList,
+            Map<String, BusinessUnit> buByCode,
+            Map<String, Object> totalsMap,
+            InventoryService.Filter f,
+            Long businessUnitId,
+            Thresholds t) {
+        String bu = (f == null || InventoryService.Filter.all(f.bu())) ? "All" : f.bu().trim();
+        String plant = (f == null || InventoryService.Filter.all(f.plant())) ? "All" : f.plant().trim();
+        String level = !"All".equals(plant) ? "unit" : (!"All".equals(bu) ? "bu" : "org");
+
+        List<String> buCodes = new ArrayList<>();
+        if ("All".equals(bu)) {
+            buCodes.addAll(buByCode.keySet());
+            plantList.stream().map(Plant::getBuCode).filter(Objects::nonNull).distinct().forEach(b -> {
+                if (!buCodes.contains(b)) buCodes.add(b);
+            });
+            d.stream().map(CalcItem::bu).filter(Objects::nonNull).distinct().forEach(b -> {
+                if (!buCodes.contains(b)) buCodes.add(b);
+            });
+        } else {
+            buCodes.add(bu);
+        }
+
+        double grandTotalValue = ((Number) totalsMap.get("v")).doubleValue();
+        List<BusinessUnitComparisonRowDto> rows = new ArrayList<>(buCodes.size());
+
+        for (String buCode : buCodes) {
+            BusinessUnit bm = buByCode.get(buCode);
+            if (bm == null) {
+                for (BusinessUnit candidate : bus.findAll()) {
+                    if (buCode.equalsIgnoreCase(candidate.getCode())) {
+                        bm = candidate;
+                        break;
+                    }
+                }
+            }
+            Long buId = bm != null ? bm.getId() : null;
+            String buName = (bm != null && bm.getName() != null && !bm.getName().isBlank()) ? bm.getName() : buCode;
+
+            List<CalcItem> buItems = d.stream()
+                    .filter(x -> buCode.equalsIgnoreCase(x.bu()))
+                    .toList();
+            List<ActionItem> buActs = acts.stream()
+                    .filter(a -> buCode.equalsIgnoreCase(a.getBuCode()))
+                    .toList();
+
+            int unitsCount = (int) plantList.stream()
+                    .filter(p -> buCode.equalsIgnoreCase(p.getBuCode()))
+                    .count();
+            if (unitsCount == 0) {
+                unitsCount = (int) buItems.stream().map(CalcItem::plant).filter(Objects::nonNull).distinct().count();
+            }
+
+            Map<String, Object> m = agg(buItems, t);
+            long batches = ((Number) m.get("batchCount")).longValue();
+            double totalValue = ((Number) m.get("v")).doubleValue();
+            double share = grandTotalValue > 0 ? (totalValue * 100.0) / grandTotalValue : 0.0;
+            double uVal = ((Number) m.get("u")).doubleValue();
+            double qVal = ((Number) m.get("q")).doubleValue();
+            double bVal = ((Number) m.get("b")).doubleValue();
+            double agedVal = ((Number) m.get("aged")).doubleValue();
+            double expVal = ((Number) m.get("exp")).doubleValue();
+            double expdVal = ((Number) m.get("expd")).doubleValue();
+            double consVal = ((Number) m.get("cons")).doubleValue();
+            long exc = ((Number) m.get("exc")).longValue();
+            long openActs = buActs.stream().filter(a -> !"Closed".equals(a.getStage())).count();
+            long overdueActs = buActs.stream().filter(ActionService::overdue).count();
+
+            rows.add(new BusinessUnitComparisonRowDto(
+                    buId,
+                    buCode,
+                    buName,
+                    buCode,
+                    unitsCount,
+                    batches,
+                    batches,
+                    totalValue,
+                    totalValue,
+                    share,
+                    uVal,
+                    uVal,
+                    qVal,
+                    qVal,
+                    bVal,
+                    bVal,
+                    agedVal,
+                    agedVal,
+                    expVal,
+                    expVal,
+                    expdVal,
+                    expdVal,
+                    consVal,
+                    consVal,
+                    exc,
+                    exc,
+                    openActs,
+                    openActs,
+                    overdueActs,
+                    overdueActs,
+                    openActs + " / " + overdueActs
+            ));
+        }
+
+        String orgName = settings.get("companyName", "Unichem Laboratories Ltd.");
+        String orgShort = settings.get("companyShort", "Unichem");
+        String scopeTitle = !"All".equals(plant) ? plant : (!"All".equals(bu) ? bu + " BU" : orgName);
+
+        long totalBatches = ((Number) totalsMap.get("batchCount")).longValue();
+        double totalU = ((Number) totalsMap.get("u")).doubleValue();
+        double totalQ = ((Number) totalsMap.get("q")).doubleValue();
+        double totalB = ((Number) totalsMap.get("b")).doubleValue();
+        double totalAged = ((Number) totalsMap.get("aged")).doubleValue();
+        double totalExp = ((Number) totalsMap.get("exp")).doubleValue();
+        double totalExpd = ((Number) totalsMap.get("expd")).doubleValue();
+        double totalCons = ((Number) totalsMap.get("cons")).doubleValue();
+        long totalExc = ((Number) totalsMap.get("exc")).longValue();
+        long totalOpenActs = acts.stream().filter(a -> !"Closed".equals(a.getStage())).count();
+        long totalOverdueActs = acts.stream().filter(ActionService::overdue).count();
+
+        BusinessUnitComparisonRowDto totalRow = new BusinessUnitComparisonRowDto(
+                null,
+                "TOTAL",
+                "Total — " + scopeTitle,
+                "TOTAL",
+                plantList.size(),
+                totalBatches,
+                totalBatches,
+                grandTotalValue,
+                grandTotalValue,
+                grandTotalValue > 0 ? 100.0 : 0.0,
+                totalU,
+                totalU,
+                totalQ,
+                totalQ,
+                totalB,
+                totalB,
+                totalAged,
+                totalAged,
+                totalExp,
+                totalExp,
+                totalExpd,
+                totalExpd,
+                totalCons,
+                totalCons,
+                totalExc,
+                totalExc,
+                totalOpenActs,
+                totalOpenActs,
+                totalOverdueActs,
+                totalOverdueActs,
+                totalOpenActs + " / " + totalOverdueActs
+        );
+
+        return new BusinessUnitComparisonResponseDto(
+                orgName,
+                orgShort,
+                scopeTitle,
+                level,
+                bu,
+                businessUnitId,
+                plant,
+                t,
+                rows,
+                rows,
+                totalRow,
+                totalRow
+        );
     }
 }

@@ -2,6 +2,10 @@ package com.unichem.inventory.web;
 
 import com.unichem.inventory.dto.CalcItem;
 import com.unichem.inventory.dto.Dtos.AgingDetailPageDto;
+import com.unichem.inventory.dto.Dtos.ConsumablePageDto;
+import com.unichem.inventory.dto.Dtos.ConsumablesSummaryResponseDto;
+import com.unichem.inventory.dto.Dtos.ExpiryMonitoringPageDto;
+import com.unichem.inventory.dto.Dtos.ExpiryMonitoringSummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.ImportResult;
 import com.unichem.inventory.dto.Dtos.InventoryAgingSummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.InventoryCategorySummaryResponseDto;
@@ -70,6 +74,7 @@ public class InventoryController {
 
     @GetMapping @PreAuthorize("hasAuthority('view.inventory')")
     public List<CalcItem> list(@RequestParam(required = false) String bu,
+                               @RequestParam(required = false) Long businessUnitId,
                                @RequestParam(required = false) String plant,
                                @RequestParam(required = false) String cat,
                                @RequestParam(required = false) String category,
@@ -84,9 +89,12 @@ public class InventoryController {
                                @RequestParam(required = false) LocalDate from,
                                @RequestParam(required = false) LocalDate to,
                                @RequestParam(required = false) String lens,
-                               @RequestParam(required = false) String bucket) {
+                               @RequestParam(required = false) String bucket,
+                               @RequestParam(required = false) String band,
+                               @RequestParam(required = false) String shelfLifeBand) {
+        String resolvedBu = inventory.resolveBu(bu, businessUnitId);
         List<CalcItem> items = inventory.calculated(filter(
-                bu,
+                resolvedBu,
                 plant,
                 pick(cat, category),
                 pick(status, stockStatus),
@@ -97,19 +105,30 @@ public class InventoryController {
                 from,
                 to
         ));
+        String rawBand = pick(band, shelfLifeBand);
         boolean hasLens = lens != null && !lens.isBlank() && !"All".equalsIgnoreCase(lens.trim());
         boolean hasBucket = bucket != null && !bucket.isBlank() && !"All".equalsIgnoreCase(bucket.trim());
-        if (!hasLens && !hasBucket) {
+        boolean hasBand = rawBand != null && !rawBand.isBlank();
+        if (!hasLens && !hasBucket && !hasBand) {
             return items;
         }
-        String normLens = InventoryService.normalizeAgingLens(lens);
-        String normBucket = InventoryService.normalizeAgingBucket(bucket);
         var thresholds = inventory.thresholds();
-        return items.stream()
-                .filter(x -> x.age() != null)
-                .filter(x -> InventoryService.matchesAgingLens(x, normLens, thresholds))
-                .filter(x -> InventoryService.matchesAgingBucket(x, normBucket, thresholds.agingDays()))
-                .toList();
+        var stream = items.stream();
+        if (hasLens || hasBucket) {
+            String normLens = InventoryService.normalizeAgingLens(lens);
+            String normBucket = InventoryService.normalizeAgingBucket(bucket);
+            stream = stream
+                    .filter(x -> x.age() != null)
+                    .filter(x -> InventoryService.matchesAgingLens(x, normLens, thresholds))
+                    .filter(x -> InventoryService.matchesAgingBucket(x, normBucket, thresholds.agingDays()));
+        }
+        if (hasBand) {
+            String normBand = InventoryService.normalizeExpiryBand(rawBand, thresholds.expiryDays());
+            stream = stream
+                    .filter(x -> x.rsl() != null && x.rsl() <= thresholds.expiryDays())
+                    .filter(x -> InventoryService.matchesExpiryBand(x, normBand, thresholds.expiryDays(), null));
+        }
+        return stream.toList();
     }
 
     /** backward-compatible 10-arg overload used by unit tests */
@@ -295,6 +314,288 @@ public class InventoryController {
         return csv(export.agingCsv(f, lens, bucket, defaultOver180), "Unichem_Aged_Inventory_" + LocalDate.now() + ".csv");
     }
 
+    @GetMapping({"/expiry-summary", "/expiry"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<ExpiryMonitoringSummaryResponseDto> expirySummary(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String band,
+            @RequestParam(required = false) String shelfLifeBand,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size) {
+        return ResponseEntity.ok(inventory.expirySummary(
+                filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                pick(band, shelfLifeBand),
+                page,
+                size
+        ));
+    }
+
+    @GetMapping({"/expiry/details", "/expiry/monitoring"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<ExpiryMonitoringPageDto> expiryDetails(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String band,
+            @RequestParam(required = false) String shelfLifeBand,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size) {
+        return ResponseEntity.ok(inventory.expiryMonitoringPage(
+                filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        pick(dept, department),
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                pick(band, shelfLifeBand),
+                page,
+                size
+        ));
+    }
+
+    @GetMapping("/expiry/export/csv") @PreAuthorize("hasAuthority('export.data')")
+    public ResponseEntity<byte[]> exportExpiryCsv(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String band,
+            @RequestParam(required = false) String shelfLifeBand) {
+        InventoryService.Filter f = filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        );
+        return csv(export.expiryCsv(f, pick(band, shelfLifeBand)), "Unichem_Expiry_Monitoring_" + LocalDate.now() + ".csv");
+    }
+
+    @GetMapping({"/consumables-summary", "/consumables"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<ConsumablesSummaryResponseDto> consumablesSummary(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) Double minv,
+            @RequestParam(required = false) Double minValueThousand,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String cs,
+            @RequestParam(required = false) String consStatus,
+            @RequestParam(required = false) String vb,
+            @RequestParam(required = false) String valueBand,
+            @RequestParam(required = false) String abc,
+            @RequestParam(required = false) String abcClass,
+            @RequestParam(required = false) String top,
+            @RequestParam(required = false) String show,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String sortBy,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size) {
+        String effectiveDept = pick(dept, department);
+        Double effectiveMinThousand = minv != null ? minv : minValueThousand;
+        return ResponseEntity.ok(inventory.consumablesSummary(
+                filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        effectiveDept,
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                effectiveDept,
+                pick(cs, consStatus),
+                pick(vb, valueBand),
+                effectiveMinThousand,
+                pick(abc, abcClass),
+                pick(top, show),
+                pick(sort, sortBy),
+                page,
+                size
+        ));
+    }
+
+    @GetMapping({"/consumables/items", "/consumables/details"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public ResponseEntity<ConsumablePageDto> consumablesItems(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) Double minv,
+            @RequestParam(required = false) Double minValueThousand,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String cs,
+            @RequestParam(required = false) String consStatus,
+            @RequestParam(required = false) String vb,
+            @RequestParam(required = false) String valueBand,
+            @RequestParam(required = false) String abc,
+            @RequestParam(required = false) String abcClass,
+            @RequestParam(required = false) String top,
+            @RequestParam(required = false) String show,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String sortBy,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size) {
+        String effectiveDept = pick(dept, department);
+        Double effectiveMinThousand = minv != null ? minv : minValueThousand;
+        return ResponseEntity.ok(inventory.consumablesPage(
+                filter(
+                        bu,
+                        plant,
+                        pick(cat, category),
+                        pick(status, stockStatus),
+                        effectiveDept,
+                        loc,
+                        pick(q, search),
+                        minValue,
+                        from,
+                        to
+                ),
+                effectiveDept,
+                pick(cs, consStatus),
+                pick(vb, valueBand),
+                effectiveMinThousand,
+                pick(abc, abcClass),
+                pick(top, show),
+                pick(sort, sortBy),
+                page,
+                size
+        ));
+    }
+
+    @GetMapping("/consumables/export/csv") @PreAuthorize("hasAuthority('export.data')")
+    public ResponseEntity<byte[]> exportConsumablesCsv(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) Double minv,
+            @RequestParam(required = false) Double minValueThousand,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(required = false) String cs,
+            @RequestParam(required = false) String consStatus,
+            @RequestParam(required = false) String vb,
+            @RequestParam(required = false) String valueBand,
+            @RequestParam(required = false) String abc,
+            @RequestParam(required = false) String abcClass,
+            @RequestParam(required = false) String top,
+            @RequestParam(required = false) String show,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String sortBy) {
+        String effectiveDept = pick(dept, department);
+        Double effectiveMinThousand = minv != null ? minv : minValueThousand;
+        InventoryService.Filter f = filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                effectiveDept,
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        );
+        return csv(
+                export.consumablesCsv(
+                        f,
+                        effectiveDept,
+                        pick(cs, consStatus),
+                        pick(vb, valueBand),
+                        effectiveMinThousand,
+                        pick(abc, abcClass),
+                        pick(top, show),
+                        pick(sort, sortBy)
+                ),
+                "Unichem_Consumables_" + LocalDate.now() + ".csv"
+        );
+    }
+
     @GetMapping("/counts") @PreAuthorize("hasAuthority('view.inventory')")
     public ResponseEntity<InventoryRecordCountsDto> recordCounts(
             @RequestParam(required = false) String bu,
@@ -447,11 +748,26 @@ public class InventoryController {
                                              @RequestParam(required = false) String q,
                                              @RequestParam(required = false) String search,
                                              @RequestParam(required = false) Double minValue,
+                                             @RequestParam(required = false) Double minv,
+                                             @RequestParam(required = false) Double minValueThousand,
                                              @RequestParam(required = false) LocalDate from,
                                              @RequestParam(required = false) LocalDate to,
                                              @RequestParam(required = false) String lens,
                                              @RequestParam(required = false) String bucket,
                                              @RequestParam(required = false) Boolean defaultOver180,
+                                             @RequestParam(required = false) String band,
+                                             @RequestParam(required = false) String shelfLifeBand,
+                                             @RequestParam(required = false) Boolean expiryScope,
+                                             @RequestParam(required = false) String cs,
+                                             @RequestParam(required = false) String consStatus,
+                                             @RequestParam(required = false) String vb,
+                                             @RequestParam(required = false) String valueBand,
+                                             @RequestParam(required = false) String abc,
+                                             @RequestParam(required = false) String abcClass,
+                                             @RequestParam(required = false) String top,
+                                             @RequestParam(required = false) String show,
+                                             @RequestParam(required = false) String sort,
+                                             @RequestParam(required = false) String sortBy,
                                              @RequestParam(defaultValue = "xlsx") String format) {
         InventoryService.Filter f = filter(
                 bu,
@@ -465,10 +781,25 @@ public class InventoryController {
                 from,
                 to
         );
+        String effectiveBand = pick(band, shelfLifeBand);
+        String effectiveCs = pick(cs, consStatus);
+        String effectiveVb = pick(vb, valueBand);
+        Double effectiveMinThousand = minv != null ? minv : minValueThousand;
+        String effectiveAbc = pick(abc, abcClass);
+        String effectiveTop = pick(top, show);
+        String effectiveSort = pick(sort, sortBy);
         if ("csv".equalsIgnoreCase(format)) {
-            return csv(export.inventoryCsv(f, lens, bucket, defaultOver180), "Unichem_Inventory_" + LocalDate.now() + ".csv");
+            return csv(
+                    export.inventoryCsv(f, lens, bucket, defaultOver180, effectiveBand, expiryScope,
+                            effectiveCs, effectiveVb, effectiveMinThousand, effectiveAbc, effectiveTop, effectiveSort),
+                    "Unichem_Inventory_" + LocalDate.now() + ".csv"
+            );
         }
-        return xlsx(export.inventory(f, lens, bucket, defaultOver180), "Unichem_Inventory_" + LocalDate.now() + ".xlsx");
+        return xlsx(
+                export.inventory(f, lens, bucket, defaultOver180, effectiveBand, expiryScope,
+                        effectiveCs, effectiveVb, effectiveMinThousand, effectiveAbc, effectiveTop, effectiveSort),
+                "Unichem_Inventory_" + LocalDate.now() + ".xlsx"
+        );
     }
 
     /** backward-compatible 4-arg overload */
@@ -489,11 +820,26 @@ public class InventoryController {
                                             @RequestParam(required = false) String q,
                                             @RequestParam(required = false) String search,
                                             @RequestParam(required = false) Double minValue,
+                                            @RequestParam(required = false) Double minv,
+                                            @RequestParam(required = false) Double minValueThousand,
                                             @RequestParam(required = false) LocalDate from,
                                             @RequestParam(required = false) LocalDate to,
                                             @RequestParam(required = false) String lens,
                                             @RequestParam(required = false) String bucket,
-                                            @RequestParam(required = false) Boolean defaultOver180) {
+                                            @RequestParam(required = false) Boolean defaultOver180,
+                                            @RequestParam(required = false) String band,
+                                            @RequestParam(required = false) String shelfLifeBand,
+                                            @RequestParam(required = false) Boolean expiryScope,
+                                            @RequestParam(required = false) String cs,
+                                            @RequestParam(required = false) String consStatus,
+                                            @RequestParam(required = false) String vb,
+                                            @RequestParam(required = false) String valueBand,
+                                            @RequestParam(required = false) String abc,
+                                            @RequestParam(required = false) String abcClass,
+                                            @RequestParam(required = false) String top,
+                                            @RequestParam(required = false) String show,
+                                            @RequestParam(required = false) String sort,
+                                            @RequestParam(required = false) String sortBy) {
         InventoryService.Filter f = filter(
                 bu,
                 plant,
@@ -506,7 +852,23 @@ public class InventoryController {
                 from,
                 to
         );
-        return csv(export.inventoryCsv(f, lens, bucket, defaultOver180), "Unichem_Inventory_" + LocalDate.now() + ".csv");
+        return csv(
+                export.inventoryCsv(
+                        f,
+                        lens,
+                        bucket,
+                        defaultOver180,
+                        pick(band, shelfLifeBand),
+                        expiryScope,
+                        pick(cs, consStatus),
+                        pick(vb, valueBand),
+                        minv != null ? minv : minValueThousand,
+                        pick(abc, abcClass),
+                        pick(top, show),
+                        pick(sort, sortBy)
+                ),
+                "Unichem_Inventory_" + LocalDate.now() + ".csv"
+        );
     }
 
     @GetMapping("/template/{kind}") @PreAuthorize("hasAnyAuthority('import.data','export.data')")

@@ -3,6 +3,8 @@ package com.unichem.inventory.service;
 import com.unichem.inventory.domain.ActionItem;
 import com.unichem.inventory.dto.CalcItem;
 import com.unichem.inventory.dto.Dtos.AgingDetailItemDto;
+import com.unichem.inventory.dto.Dtos.ConsumableItemDto;
+import com.unichem.inventory.dto.Dtos.ExpiryMonitoringItemDto;
 import com.unichem.inventory.dto.Thresholds;
 import lombok.RequiredArgsConstructor;
 import org.apache.poi.ss.usermodel.*;
@@ -66,6 +68,47 @@ public class ExportService {
         );
     }
 
+    private static final String[] EXPIRY_HEAD = {
+            "BU", "Plant", "Material Description", "Material Code", "Category", "Department", "Sub-category", "Storage Loc", "Batch/Lot", "UOM",
+            "Quantity", "Unrestricted Qty", "Quality Qty", "Blocked Qty", "Unit Cost", "Value", "MFG Date",
+            "Monitoring Date (SLED/BBD)", "Monitoring Date Type", "Remaining Days", "Shelf-Life Band", "Stock Status",
+            "Action Plan", "Responsible", "Target Completion", "Action ID", "Action Stage"
+    };
+
+    private List<Object> expiryRow(ExpiryMonitoringItemDto x) {
+        return Arrays.asList(
+                x.bu(), x.plant(), x.materialDescription(), x.materialCode(), x.category(), x.dept(), x.subCat(), x.storageLoc(), x.batch(), x.uom(),
+                x.quantity(), x.unrestrictedQty(), x.qualityQty(), x.blockedQty(), x.unitCost(), Math.round(x.value()), x.mfgDate(),
+                x.monitoringDate(), x.monitoringDateType(), x.remainingDays(), x.shelfLifeBand(), x.stockStatus(),
+                x.actionPlan() != null ? x.actionPlan() : "",
+                x.responsible() != null ? x.responsible() : "",
+                x.targetCompletion(),
+                x.actionId() != null ? x.actionId() : "",
+                x.actionStage() != null ? x.actionStage() : ""
+        );
+    }
+
+    private static final String[] CONS_HEAD = {
+            "BU", "Plant", "Item Description", "Material Code", "Department", "Sub-category", "Storage Loc", "Batch/Lot", "UOM",
+            "Current Stock", "Unrestricted Qty", "Quality Qty", "Blocked Qty", "Unit Cost", "Stock Value", "ABC Class",
+            "Receipt / GRN Date", "Lying Since", "Inventory Age (d)", "Last Issue Date", "Days Since Issue", "Status",
+            "Stock Status", "Action / Remarks", "Responsible", "Target Date", "Action ID", "Action Stage"
+    };
+
+    private List<Object> consRow(ConsumableItemDto x) {
+        return Arrays.asList(
+                x.bu(), x.plant(), x.itemDescription(), x.materialCode(), x.department(), x.subCategory(), x.storageLoc(), x.batch(), x.uom(),
+                x.currentStock(), x.unrestrictedQty(), x.qualityQty(), x.blockedQty(), x.unitCost(), Math.round(x.stockValue()), x.abcClass(),
+                x.receiptGrnDate(), x.lyingSince(), x.inventoryAge(), x.lastIssueDate(), x.daysSinceIssue(), x.status(),
+                x.stockStatus(),
+                x.action() != null ? x.action() : "",
+                x.responsible() != null ? x.responsible() : "",
+                x.targetDate(),
+                x.actionId() != null ? x.actionId() : "",
+                x.actionStage() != null ? x.actionStage() : ""
+        );
+    }
+
     public byte[] inventory(InventoryService.Filter f) {
         Thresholds t = settings.thresholds();
         List<CalcItem> d = inventory.calculated(f);
@@ -74,6 +117,42 @@ public class ExportService {
     }
 
     public byte[] inventory(InventoryService.Filter f, String lens, String bucket, Boolean defaultOver180) {
+        return inventory(f, lens, bucket, defaultOver180, null, null);
+    }
+
+    public byte[] inventory(InventoryService.Filter f, String lens, String bucket, Boolean defaultOver180, String band, Boolean expiryScope) {
+        return inventory(f, lens, bucket, defaultOver180, band, expiryScope, null, null, null, null, null, null);
+    }
+
+    public byte[] inventory(
+            InventoryService.Filter f,
+            String lens,
+            String bucket,
+            Boolean defaultOver180,
+            String band,
+            Boolean expiryScope,
+            String cs,
+            String vb,
+            Double minvThousand,
+            String abc,
+            String top,
+            String sort) {
+        boolean isConsExport = (cs != null && !cs.isBlank())
+                || (vb != null && !vb.isBlank())
+                || (minvThousand != null && minvThousand > 0)
+                || (abc != null && !abc.isBlank())
+                || (top != null && !top.isBlank())
+                || (sort != null && !sort.isBlank() && "Consumable".equalsIgnoreCase(f != null ? f.cat() : null));
+        if (isConsExport) {
+            List<ConsumableItemDto> rows = inventory.consumableItems(f, f != null ? f.dept() : null, cs, vb, minvThousand, abc, top, sort);
+            audit.log("Exported consumables", rows.size() + " records");
+            return book(Map.of("Consumables", sheet(CONS_HEAD, rows.stream().map(this::consRow).toList())));
+        }
+        if ((band != null && !band.isBlank()) || Boolean.TRUE.equals(expiryScope)) {
+            List<ExpiryMonitoringItemDto> rows = inventory.expiryMonitoringItems(f, band);
+            audit.log("Exported expiry monitoring", rows.size() + " records");
+            return book(Map.of("Expiry Monitoring", sheet(EXPIRY_HEAD, rows.stream().map(this::expiryRow).toList())));
+        }
         if ((lens != null && !lens.isBlank() && !"All".equalsIgnoreCase(lens))
                 || (bucket != null && !bucket.isBlank() && !"All".equalsIgnoreCase(bucket))
                 || Boolean.TRUE.equals(defaultOver180)) {
@@ -92,6 +171,38 @@ public class ExportService {
     }
 
     public byte[] inventoryCsv(InventoryService.Filter f, String lens, String bucket, Boolean defaultOver180) {
+        return inventoryCsv(f, lens, bucket, defaultOver180, null, null);
+    }
+
+    public byte[] inventoryCsv(InventoryService.Filter f, String lens, String bucket, Boolean defaultOver180, String band, Boolean expiryScope) {
+        return inventoryCsv(f, lens, bucket, defaultOver180, band, expiryScope, null, null, null, null, null, null);
+    }
+
+    public byte[] inventoryCsv(
+            InventoryService.Filter f,
+            String lens,
+            String bucket,
+            Boolean defaultOver180,
+            String band,
+            Boolean expiryScope,
+            String cs,
+            String vb,
+            Double minvThousand,
+            String abc,
+            String top,
+            String sort) {
+        boolean isConsExport = (cs != null && !cs.isBlank())
+                || (vb != null && !vb.isBlank())
+                || (minvThousand != null && minvThousand > 0)
+                || (abc != null && !abc.isBlank())
+                || (top != null && !top.isBlank())
+                || ("Consumable".equalsIgnoreCase(f != null ? f.cat() : null));
+        if (isConsExport) {
+            return consumablesCsv(f, f != null ? f.dept() : null, cs, vb, minvThousand, abc, top, sort);
+        }
+        if ((band != null && !band.isBlank()) || Boolean.TRUE.equals(expiryScope)) {
+            return expiryCsv(f, band);
+        }
         if ((lens != null && !lens.isBlank() && !"All".equalsIgnoreCase(lens))
                 || (bucket != null && !bucket.isBlank() && !"All".equalsIgnoreCase(bucket))
                 || Boolean.TRUE.equals(defaultOver180)) {
@@ -104,6 +215,26 @@ public class ExportService {
         List<AgingDetailItemDto> rows = inventory.agingDetailItems(f, lens, bucket, defaultOver180);
         audit.log("Exported aged inventory (CSV)", rows.size() + " records");
         return csv(AGING_HEAD, rows.stream().map(this::agingRow).toList());
+    }
+
+    public byte[] expiryCsv(InventoryService.Filter f, String band) {
+        List<ExpiryMonitoringItemDto> rows = inventory.expiryMonitoringItems(f, band);
+        audit.log("Exported expiry monitoring (CSV)", rows.size() + " records");
+        return csv(EXPIRY_HEAD, rows.stream().map(this::expiryRow).toList());
+    }
+
+    public byte[] consumablesCsv(
+            InventoryService.Filter f,
+            String itemDept,
+            String cs,
+            String vb,
+            Double minvThousand,
+            String abc,
+            String top,
+            String sort) {
+        List<ConsumableItemDto> rows = inventory.consumableItems(f, itemDept, cs, vb, minvThousand, abc, top, sort);
+        audit.log("Exported consumables (CSV)", rows.size() + " records");
+        return csv(CONS_HEAD, rows.stream().map(this::consRow).toList());
     }
 
     private static byte[] csv(String[] head, List<List<Object>> rows) {

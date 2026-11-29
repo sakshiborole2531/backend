@@ -1000,5 +1000,480 @@ class AutomaticImportTest {
         assertThat(agingCsv).contains("Responsible Function,Required Action");
         assertThat(agingCsv).contains("INT-201");
         assertThat(agingCsv).doesNotContain("RM-202");
+
+        // h) Expiry Monitoring Summary, Shelf-Life Bands (ALL, EXPIRED, 0_30, 31_90, 91_180), Action Plan linkage & CSV Export
+        // Configure explicit expiry dates relative to LocalDate.now() so remainingDays fall into each band:
+        // 1) Already Expired (rsl = -10): qcAndBlockedItem (INT-201, value = 600,000, Retest)
+        qcAndBlockedItem.setExpiryDate(LocalDate.now().minusDays(10));
+        qcAndBlockedItem.setDateType("Retest");
+
+        // 2) <= 30 Days Left (rsl = 15): RM-101 (id=1, value = 50,000, Expiry)
+        InventoryItem rm101 = inventoryStore.values().stream().filter(i -> "RM-101".equals(i.getCode())).findFirst().orElseThrow();
+        rm101.setExpiryDate(LocalDate.now().plusDays(15));
+        rm101.setDateType("Expiry");
+
+        // 3) 31-90 Days Left (rsl = 60): RM-102 (value = 80,000, Expiry)
+        InventoryItem rm102 = inventoryStore.values().stream().filter(i -> "RM-102".equals(i.getCode())).findFirst().orElseThrow();
+        rm102.setExpiryDate(LocalDate.now().plusDays(60));
+        rm102.setDateType("Expiry");
+
+        // 4) 91-180 Days Left (rsl = 120): FG-103 (value = 120,000, Expiry)
+        InventoryItem fg103 = inventoryStore.values().stream().filter(i -> "FG-103".equals(i.getCode())).findFirst().orElseThrow();
+        fg103.setExpiryDate(LocalDate.now().plusDays(120));
+        fg103.setDateType("Expiry");
+
+        // 5) > 180 Days Left (rsl = 250): aged181Item (RM-202, value = 200,000 - outside <= 180 window)
+        aged181Item.setExpiryDate(LocalDate.now().plusDays(250));
+
+        // Attach an open ActionItem to RM-101 so 1 of the 4 expiring items has an action plan, and 3 are "Without action plan"
+        actionStore.clear();
+        ActionItem openAct = new ActionItem();
+        openAct.setId("ACT-0901");
+        openAct.setItemKey(rm101.itemKey());
+        openAct.setBuCode(rm101.getBuCode());
+        openAct.setPlant(rm101.getPlant());
+        openAct.setCode(rm101.getCode());
+        openAct.setName(rm101.getName());
+        openAct.setBatch(rm101.getBatch());
+        openAct.setMatType(rm101.getMatType());
+        openAct.setPlan("Consume in next campaign");
+        openAct.setFunctionName("Production");
+        openAct.setPerson("A. Sharma");
+        openAct.setTargetDate(LocalDate.now().plusDays(10));
+        openAct.setStage("Owned");
+        openAct.setPriority("P1");
+        actionStore.put(openAct.getId(), openAct);
+        lenient().when(actionRepo.findAll()).thenAnswer(inv -> new ArrayList<>(actionStore.values()));
+
+        // Total expiry <= 180 days: 4 batches (INT-201: 600k, RM-101: 50k, RM-102: 80k, FG-103: 120k) = 850,000
+        // Without action plan: 3 batches (INT-201, RM-102, FG-103) = 800,000
+        invMvc.perform(get("/api/inventory/expiry-summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalRecordCount").value(5))
+                .andExpect(jsonPath("$.visibleRecordCount").value(5))
+                .andExpect(jsonPath("$.hiddenRecordCount").value(1))
+                .andExpect(jsonPath("$.recordCountText").value("5 of 5 records · 1 hidden (inactive plant)"))
+                .andExpect(jsonPath("$.monitoringBatchCount").value(4))
+                .andExpect(jsonPath("$.monitoringTotalValue").value(850000.0))
+                .andExpect(jsonPath("$.totalExpiry180.count").value(4))
+                .andExpect(jsonPath("$.totalExpiry180.value").value(850000.0))
+                .andExpect(jsonPath("$.alreadyExpired.count").value(1))
+                .andExpect(jsonPath("$.alreadyExpired.value").value(600000.0))
+                .andExpect(jsonPath("$.within30Days.count").value(1))
+                .andExpect(jsonPath("$.within30Days.value").value(50000.0))
+                .andExpect(jsonPath("$.within31To90Days.count").value(1))
+                .andExpect(jsonPath("$.within31To90Days.value").value(80000.0))
+                .andExpect(jsonPath("$.within91To180Days.count").value(1))
+                .andExpect(jsonPath("$.within91To180Days.value").value(120000.0))
+                .andExpect(jsonPath("$.withoutActionPlan.count").value(3))
+                .andExpect(jsonPath("$.withoutActionPlan.value").value(800000.0))
+                // First item in monitoringPage is the most urgent (Already Expired INT-201, rsl = -10, Retest)
+                .andExpect(jsonPath("$.monitoringPage.items[0].materialCode").value("INT-201"))
+                .andExpect(jsonPath("$.monitoringPage.items[0].monitoringDateType").value("Retest"))
+                .andExpect(jsonPath("$.monitoringPage.items[0].remainingDays").value(-10))
+                .andExpect(jsonPath("$.monitoringPage.items[0].hasActionPlan").value(false))
+                // Second item is RM-101 (rsl = 15, has open Action Plan)
+                .andExpect(jsonPath("$.monitoringPage.items[1].materialCode").value("RM-101"))
+                .andExpect(jsonPath("$.monitoringPage.items[1].hasActionPlan").value(true))
+                .andExpect(jsonPath("$.monitoringPage.items[1].actionPlan").value("Consume in next campaign"))
+                .andExpect(jsonPath("$.monitoringPage.items[1].responsible").value("Production · A. Sharma"));
+
+        // Test Shelf-Life Band filter (0_30) + Search filter (MYCLAV) on /api/inventory/expiry/details
+        invMvc.perform(get("/api/inventory/expiry/details")
+                        .param("shelfLifeBand", "0_30")
+                        .param("search", "MYCLAV")
+                        .param("page", "0")
+                        .param("size", "10"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.totalValue").value(50000.0))
+                .andExpect(jsonPath("$.items[0].materialCode").value("RM-101"))
+                .andExpect(jsonPath("$.items[0].remainingDays").value(15));
+
+        // Test Expiry Monitoring CSV Export respecting Shelf-Life Band + Search filters
+        String expiryCsv = invMvc.perform(get("/api/inventory/expiry/export/csv")
+                        .param("band", "0_30")
+                        .param("search", "MYCLAV"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", org.hamcrest.Matchers.containsString("text/csv")))
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(expiryCsv).contains("Monitoring Date (SLED/BBD),Monitoring Date Type,Remaining Days,Shelf-Life Band,Stock Status,Action Plan,Responsible,Target Completion");
+        assertThat(expiryCsv).contains("RM-101");
+        assertThat(expiryCsv).contains("Consume in next campaign");
+        assertThat(expiryCsv).doesNotContain("INT-201");
+        assertThat(expiryCsv).doesNotContain("FG-103");
+
+        // i) Consumables Module API (/api/inventory/consumables-summary, /api/inventory/consumables/items, /api/inventory/consumables/export/csv)
+        // Seed 3 consumable items across Engineering and QC:
+        // 1) Engineering - High Value Class A, Non-Moving (age = 400d, no issue -> Non-Moving, value = 600,000)
+        InventoryItem consEng1 = new InventoryItem();
+        consEng1.setId(601L);
+        consEng1.setPlant("PITHAMPUR-API");
+        consEng1.setBuCode("API");
+        consEng1.setMatType("Consumable");
+        consEng1.setDepartment("Engineering");
+        consEng1.setSubCategory("Mechanical Spares");
+        consEng1.setCode("CON-301");
+        consEng1.setName("REACTOR MECHANICAL SEAL");
+        consEng1.setBatch("BCON301");
+        consEng1.setUom("NOS");
+        consEng1.setUnrestrictedQty(new java.math.BigDecimal("2"));
+        consEng1.setQualityQty(java.math.BigDecimal.ZERO);
+        consEng1.setBlockedQty(java.math.BigDecimal.ZERO);
+        consEng1.setUnitCost(new java.math.BigDecimal("300000"));
+        consEng1.setReceiptDate(LocalDate.now().minusDays(400));
+        consEng1.setLastIssueDate(null); // no issue -> idle = 400 > 180 -> Non-Moving
+        inventoryStore.put(601L, consEng1);
+
+        // 2) Engineering - Class B, Long Lying (age = 380d, last issue = 30d ago -> movement = Normal, age > 365 -> Long Lying, value = 180,000)
+        InventoryItem consEng2 = new InventoryItem();
+        consEng2.setId(602L);
+        consEng2.setPlant("PITHAMPUR-API");
+        consEng2.setBuCode("API");
+        consEng2.setMatType("Consumable");
+        consEng2.setDepartment("Engineering");
+        consEng2.setSubCategory("Electrical");
+        consEng2.setCode("CON-302");
+        consEng2.setName("VFD DRIVE MODULE");
+        consEng2.setBatch("BCON302");
+        consEng2.setUom("NOS");
+        consEng2.setUnrestrictedQty(new java.math.BigDecimal("3"));
+        consEng2.setQualityQty(java.math.BigDecimal.ZERO);
+        consEng2.setBlockedQty(java.math.BigDecimal.ZERO);
+        consEng2.setUnitCost(new java.math.BigDecimal("60000"));
+        consEng2.setReceiptDate(LocalDate.now().minusDays(380));
+        consEng2.setLastIssueDate(LocalDate.now().minusDays(30));
+        inventoryStore.put(602L, consEng2);
+
+        // 3) QC - Class C, Normal (age = 40d, last issue = 10d ago -> Normal, value = 20,000)
+        InventoryItem consQc1 = new InventoryItem();
+        consQc1.setId(603L);
+        consQc1.setPlant("PITHAMPUR-API");
+        consQc1.setBuCode("API");
+        consQc1.setMatType("Consumable");
+        consQc1.setDepartment("QC");
+        consQc1.setSubCategory("HPLC Columns");
+        consQc1.setCode("CON-303");
+        consQc1.setName("HPLC C18 COLUMN");
+        consQc1.setBatch("BCON303");
+        consQc1.setUom("NOS");
+        consQc1.setUnrestrictedQty(new java.math.BigDecimal("1"));
+        consQc1.setQualityQty(java.math.BigDecimal.ZERO);
+        consQc1.setBlockedQty(java.math.BigDecimal.ZERO);
+        consQc1.setUnitCost(new java.math.BigDecimal("20000"));
+        consQc1.setReceiptDate(LocalDate.now().minusDays(40));
+        consQc1.setLastIssueDate(LocalDate.now().minusDays(10));
+        inventoryStore.put(603L, consQc1);
+
+        // Total Consumables: 3 items, total value = 800,000
+        // Engineering: 2 items, value = 780,000, agingOver90 = 780,000, agingOver180 = 780,000, longLyingOver365 = 780,000, nonMovingItemCount = 1
+        // QC: 1 item, value = 20,000
+        // ABC across all 3: CON-301 (600k / 800k: before=0 -> 'A'), CON-302 (180k: before=600k/800k=0.75 < 0.90 -> 'B'), CON-303 (20k: before=780k/800k=0.975 -> 'C')
+        invMvc.perform(get("/api/inventory/consumables-summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalRecordCount").value(8))
+                .andExpect(jsonPath("$.visibleRecordCount").value(8))
+                .andExpect(jsonPath("$.hiddenRecordCount").value(1))
+                .andExpect(jsonPath("$.totalConsumableItems").value(3))
+                .andExpect(jsonPath("$.totalConsumableValue").value(800000.0))
+                .andExpect(jsonPath("$.allDepartments.itemCount").value(3))
+                .andExpect(jsonPath("$.allDepartments.stockValue").value(800000.0))
+                .andExpect(jsonPath("$.departmentSummaries.length()").value(5))
+                // Engineering is index 1 in DEPTS ("Production", "Engineering", "QC", "EHS", "Other")
+                .andExpect(jsonPath("$.departmentSummaries[1].department").value("Engineering"))
+                .andExpect(jsonPath("$.departmentSummaries[1].itemCount").value(2))
+                .andExpect(jsonPath("$.departmentSummaries[1].stockValue").value(780000.0))
+                .andExpect(jsonPath("$.departmentSummaries[1].agingOver90Value").value(780000.0))
+                .andExpect(jsonPath("$.departmentSummaries[1].agingOver180Value").value(780000.0))
+                .andExpect(jsonPath("$.departmentSummaries[1].longLyingOver365Value").value(780000.0))
+                .andExpect(jsonPath("$.departmentSummaries[1].nonMovingItemCount").value(1))
+                // KPI summary verification
+                .andExpect(jsonPath("$.kpiSummary.itemCount").value(3))
+                .andExpect(jsonPath("$.kpiSummary.stockValue").value(800000.0))
+                .andExpect(jsonPath("$.kpiSummary.highValueCount").value(1))
+                .andExpect(jsonPath("$.kpiSummary.highValueValue").value(600000.0))
+                .andExpect(jsonPath("$.kpiSummary.classACount").value(1))
+                .andExpect(jsonPath("$.kpiSummary.idleHighCostCount").value(1))
+                .andExpect(jsonPath("$.kpiSummary.idleHighCostValue").value(600000.0))
+                // Item page sorted by inventory age oldest first (400d -> 380d -> 40d)
+                .andExpect(jsonPath("$.itemPage.content.length()").value(3))
+                .andExpect(jsonPath("$.itemPage.content[0].materialCode").value("CON-301"))
+                .andExpect(jsonPath("$.itemPage.content[0].abcClass").value("A"))
+                .andExpect(jsonPath("$.itemPage.content[0].status").value("Non-Moving"))
+                .andExpect(jsonPath("$.itemPage.content[1].materialCode").value("CON-302"))
+                .andExpect(jsonPath("$.itemPage.content[1].abcClass").value("B"))
+                .andExpect(jsonPath("$.itemPage.content[1].status").value("Long Lying"))
+                .andExpect(jsonPath("$.itemPage.content[1].daysSinceIssue").value(30))
+                .andExpect(jsonPath("$.itemPage.content[2].materialCode").value("CON-303"))
+                .andExpect(jsonPath("$.itemPage.content[2].abcClass").value("C"))
+                .andExpect(jsonPath("$.itemPage.content[2].status").value("Normal"));
+
+        // Verify minv in ₹ thousand (minv=50 -> ₹50,000 excludes CON-303 which is ₹20,000) + dept=Engineering
+        invMvc.perform(get("/api/inventory/consumables/items")
+                        .param("dept", "Engineering")
+                        .param("minv", "50")
+                        .param("sort", "value_asc"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(2))
+                // Sorted by stock value low-to-high: CON-302 (180k) before CON-301 (600k)
+                .andExpect(jsonPath("$.content[0].materialCode").value("CON-302"))
+                .andExpect(jsonPath("$.content[1].materialCode").value("CON-301"));
+
+        // Verify Consumables CSV export respecting ABC Class + Department filters
+        String consCsv = invMvc.perform(get("/api/inventory/consumables/export/csv")
+                        .param("dept", "Engineering")
+                        .param("abc", "A"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", org.hamcrest.Matchers.containsString("text/csv")))
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+
+        assertThat(consCsv).contains("Item Description,Material Code,Department,Sub-category,Storage Loc,Batch/Lot,UOM,Current Stock");
+        assertThat(consCsv).contains("CON-301");
+        assertThat(consCsv).doesNotContain("CON-302");
+        assertThat(consCsv).doesNotContain("CON-303");
+
+        // j) Identification & Prioritization API (/api/reports/identification-prioritization, /api/reports/priority-exceptions, /api/reports/fifo-fefo)
+        // Add a second batch of RM-101 at PITHAMPUR-API with a LATER expiry date (plusDays(90)) that was issued AFTER RM-101's receiptDate,
+        // causing RM-101 (earlier expiry = plusDays(15), no issue) to be a FEFO exception ("FAIL"), while the newer batch is "OK".
+        rm101.setReceiptDate(LocalDate.now().minusDays(60));
+        rm101.setLastIssueDate(null);
+
+        InventoryItem rm101LaterBatch = new InventoryItem();
+        rm101LaterBatch.setId(701L);
+        rm101LaterBatch.setPlant("PITHAMPUR-API");
+        rm101LaterBatch.setBuCode("API");
+        rm101LaterBatch.setMatType("Raw Material");
+        rm101LaterBatch.setCode("RM-101"); // same material + plant as rm101
+        rm101LaterBatch.setName("MYCLAV ACTIVE POWDER");
+        rm101LaterBatch.setBatch("BMYC01-LATER");
+        rm101LaterBatch.setUom("KG");
+        rm101LaterBatch.setUnrestrictedQty(new java.math.BigDecimal("100"));
+        rm101LaterBatch.setQualityQty(java.math.BigDecimal.ZERO);
+        rm101LaterBatch.setBlockedQty(java.math.BigDecimal.ZERO);
+        rm101LaterBatch.setUnitCost(new java.math.BigDecimal("500"));
+        rm101LaterBatch.setReceiptDate(LocalDate.now().minusDays(30));
+        rm101LaterBatch.setExpiryDate(LocalDate.now().plusDays(90)); // expires later than rm101 (plusDays(15))
+        rm101LaterBatch.setLastIssueDate(LocalDate.now().minusDays(5)); // issued after rm101 receiptDate -> violates FEFO on rm101!
+        inventoryStore.put(701L, rm101LaterBatch);
+
+        ReportService repService = new ReportService(invService, actService, settingsService, snapshotService, buRepo, plantRepo, currentUserService, auditService);
+        ReportController repController = new ReportController(analyticsService, snapshotService, expService, currentUserService, auditService, repService);
+        MockMvc repMvc = MockMvcBuilders.standaloneSetup(repController)
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
+
+        // 1) Consolidated GET /api/reports/identification-prioritization
+        repMvc.perform(get("/api/reports/identification-prioritization")
+                        .param("page", "0")
+                        .param("size", "5"))
+                .andExpect(status().isOk())
+                // 7 Key Alerts & Exceptions
+                .andExpect(jsonPath("$.alerts.length()").value(7))
+                .andExpect(jsonPath("$.alerts[0].alertType").value("EXPIRED_30"))
+                .andExpect(jsonPath("$.alerts[0].priority").value("CRITICAL"))
+                .andExpect(jsonPath("$.alerts[0].count").value(2)) // INT-201 (-10d) and RM-101 (+15d)
+                .andExpect(jsonPath("$.alerts[1].alertType").value("BLOCKED"))
+                .andExpect(jsonPath("$.alerts[1].count").value(1)) // INT-201
+                .andExpect(jsonPath("$.alerts[2].alertType").value("HIGH_VALUE_AGED"))
+                .andExpect(jsonPath("$.alerts[3].alertType").value("BLOCKED_RESTRICTED_AGED"))
+                .andExpect(jsonPath("$.alerts[4].alertType").value("AGED_OVER_180"))
+                .andExpect(jsonPath("$.alerts[5].alertType").value("IDLE_CONSUMABLES"))
+                .andExpect(jsonPath("$.alerts[5].count").value(2)) // CON-301 (Non-Moving) and CON-302 (Long Lying)
+                .andExpect(jsonPath("$.alerts[6].alertType").value("FIFO_FEFO"))
+                .andExpect(jsonPath("$.alerts[6].count").value(1)) // RM-101 batch BMYC01
+                // Priority Summary (P1, P2, P3)
+                .andExpect(jsonPath("$.prioritySummary.length()").value(3))
+                .andExpect(jsonPath("$.prioritySummary[0].priority").value("P1"))
+                .andExpect(jsonPath("$.prioritySummary[0].count").value(org.hamcrest.Matchers.greaterThanOrEqualTo(1)))
+                // Ranked Priority Exceptions (top item is INT-201 with Expired + Blocked + QH + NM + AGED -> 5 real flags -> Expired +4)
+                .andExpect(jsonPath("$.priorityExceptions.content[0].materialCode").value("INT-201"))
+                .andExpect(jsonPath("$.priorityExceptions.content[0].priority").value("P1"))
+                .andExpect(jsonPath("$.priorityExceptions.content[0].exceptionType").value("Expired"))
+                .andExpect(jsonPath("$.priorityExceptions.content[0].exceptionCount").value(org.hamcrest.Matchers.greaterThanOrEqualTo(3)))
+                .andExpect(jsonPath("$.priorityExceptions.content[0].owner").value(org.hamcrest.Matchers.nullValue()))
+                // FIFO / FEFO Compliance (1 FAIL [RM-101 BMYC01], 1 OK [RM-101 BMYC01-LATER], rest NA -> 1/2 = 50.0%)
+                .andExpect(jsonPath("$.fifoFefoCompliance.compliantCount").value(1))
+                .andExpect(jsonPath("$.fifoFefoCompliance.exceptionCount").value(1))
+                .andExpect(jsonPath("$.fifoFefoCompliance.totalApplicableCount").value(2))
+                .andExpect(jsonPath("$.fifoFefoCompliance.compliancePercentage").value(50.0));
+
+        // 2) Verify Owner linkage on Priority Exceptions for RM-101 (assigned to "Production · A. Sharma" in step h)
+        repMvc.perform(get("/api/reports/priority-exceptions")
+                        .param("search", "RM-101")
+                        .param("alertType", "EXPIRED_30"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].materialCode").value("RM-101"))
+                .andExpect(jsonPath("$.content[0].batch").value("BMYC01"))
+                .andExpect(jsonPath("$.content[0].owned").value(true))
+                .andExpect(jsonPath("$.content[0].owner").value("Production · A. Sharma"));
+
+        // k) Ownership -> Action -> Closure Dashboard API (/api/ownership-action-closure/dashboard & /api/reports/ownership-action-closure)
+        ActionController actController = new ActionController(actService, expService, analyticsService);
+        MockMvc actMvc = MockMvcBuilders.standaloneSetup(actController)
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
+
+        // 1) Empty actions state returns empty arrays (no fake/demo records) and closureRate = 0
+        actionStore.clear();
+        actMvc.perform(get("/api/ownership-action-closure/dashboard"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.summary.owned").value(0))
+                .andExpect(jsonPath("$.summary.inAction").value(0))
+                .andExpect(jsonPath("$.summary.overdueEscalated").value(0))
+                .andExpect(jsonPath("$.summary.closedThisMonth").value(0))
+                .andExpect(jsonPath("$.summary.closureRate").value(0.0))
+                .andExpect(jsonPath("$.ownershipByFunction").isEmpty())
+                .andExpect(jsonPath("$.upcomingActions").isEmpty());
+
+        // 2) Seed 4 actions across stages & due dates:
+        //    - ACT-1001: Owned, targetDate = today + 5 days (Due <=7d, On track / Due <7d), function = Production
+        ActionItem a1 = new ActionItem();
+        a1.setId("ACT-1001");
+        a1.setItemKey(rm101.itemKey());
+        a1.setBuCode("API");
+        a1.setPlant("PITHAMPUR-API");
+        a1.setCode("RM-101");
+        a1.setName("MYCLAV ACTIVE POWDER");
+        a1.setBatch("BMYC01");
+        a1.setActionType("Priority consumption");
+        a1.setPlan("Consume in next campaign");
+        a1.setPriority("P1");
+        a1.setFunctionName("Production");
+        a1.setPerson("A. Sharma");
+        a1.setStage("Owned");
+        a1.setTargetDate(LocalDate.now().plusDays(5));
+        actionStore.put(a1.getId(), a1);
+
+        //    - ACT-1002: In Action, targetDate = today - 5 days (Overdue -> L1 · Function Head), function = QC
+        ActionItem a2 = new ActionItem();
+        a2.setId("ACT-1002");
+        a2.setItemKey(qcAndBlockedItem.itemKey());
+        a2.setBuCode("API");
+        a2.setPlant("PITHAMPUR-API");
+        a2.setCode("INT-201");
+        a2.setName("MYCLAV INTERMEDIATE GRANULES");
+        a2.setBatch("BINT01");
+        a2.setActionType("Expiry/retest review");
+        a2.setPlan("Retest batch BINT01");
+        a2.setPriority("P1");
+        a2.setFunctionName("QC");
+        a2.setPerson("Dr. Nair");
+        a2.setStage("In Action");
+        a2.setTargetDate(LocalDate.now().minusDays(5));
+        actionStore.put(a2.getId(), a2);
+
+        //    - ACT-1003: In Action, targetDate = today - 20 days (>14 days overdue -> L2 · Plant Head), function = Engineering
+        ActionItem a3 = new ActionItem();
+        a3.setId("ACT-1003");
+        a3.setItemKey(consEng1.itemKey());
+        a3.setBuCode("API");
+        a3.setPlant("PITHAMPUR-API");
+        a3.setCode("CON-301");
+        a3.setName("REACTOR MECHANICAL SEAL");
+        a3.setBatch("BCON301");
+        a3.setActionType("Engineering consumption planning");
+        a3.setPlan("Use seal during overhaul");
+        a3.setPriority("P2");
+        a3.setFunctionName("Engineering");
+        a3.setPerson("R. Kulkarni");
+        a3.setStage("In Action");
+        a3.setTargetDate(LocalDate.now().minusDays(20));
+        actionStore.put(a3.getId(), a3);
+
+        //    - ACT-1004: Closed this month (closedDate = today), function = Production
+        ActionItem a4 = new ActionItem();
+        a4.setId("ACT-1004");
+        a4.setItemKey(fg103.itemKey());
+        a4.setBuCode("Formulation");
+        a4.setPlant("Baddi-1");
+        a4.setCode("FG-103");
+        a4.setName("MYCLAV 625 TABLETS");
+        a4.setBatch("BMYC02");
+        a4.setActionType("Priority consumption");
+        a4.setPlan("Dispatched to depot");
+        a4.setPriority("P2");
+        a4.setFunctionName("Production");
+        a4.setPerson("S. Verma");
+        a4.setStage("Closed");
+        a4.setTargetDate(LocalDate.now().minusDays(2));
+        a4.setClosedDate(LocalDate.now());
+        a4.setClosure("Consumed — Dispatched");
+        actionStore.put(a4.getId(), a4);
+
+        // Verify GET /api/ownership-action-closure/dashboard:
+        // Total actions = 4 (1 Closed, 3 Open: 1 Owned, 2 In Action, 2 Overdue [ACT-1003 -20d, ACT-1002 -5d])
+        // Closure rate = 1 / 4 * 100 = 25.0%
+        // Upcoming actions sorted by targetDate ASC: ACT-1003 (-20d, L2 · Plant Head), ACT-1002 (-5d, L1 · Function Head), ACT-1001 (+5d, Due <=7d)
+        actMvc.perform(get("/api/ownership-action-closure/dashboard"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.summary.owned").value(1))
+                .andExpect(jsonPath("$.summary.inAction").value(2))
+                .andExpect(jsonPath("$.summary.overdueEscalated").value(2))
+                .andExpect(jsonPath("$.summary.closedThisMonth").value(1))
+                .andExpect(jsonPath("$.summary.closureRate").value(25.0))
+                .andExpect(jsonPath("$.ownershipByFunction.length()").value(3))
+                // Alphabetical functions: Engineering, Production, QC
+                .andExpect(jsonPath("$.ownershipByFunction[0].function").value("Engineering"))
+                .andExpect(jsonPath("$.ownershipByFunction[0].open").value(1))
+                .andExpect(jsonPath("$.ownershipByFunction[0].overdue").value(1))
+                .andExpect(jsonPath("$.ownershipByFunction[0].load").value(1))
+                .andExpect(jsonPath("$.ownershipByFunction[1].function").value("Production"))
+                .andExpect(jsonPath("$.ownershipByFunction[1].open").value(1))
+                .andExpect(jsonPath("$.ownershipByFunction[1].closed").value(1))
+                .andExpect(jsonPath("$.upcomingActions.length()").value(3))
+                .andExpect(jsonPath("$.upcomingActions[0].id").value("ACT-1003"))
+                .andExpect(jsonPath("$.upcomingActions[0].escalatedToPlantHead").value(true))
+                .andExpect(jsonPath("$.upcomingActions[0].escalation").value("L2 · Plant Head"))
+                .andExpect(jsonPath("$.upcomingActions[0].status").value("Escalated"))
+                .andExpect(jsonPath("$.upcomingActions[1].id").value("ACT-1002"))
+                .andExpect(jsonPath("$.upcomingActions[1].overdue").value(true))
+                .andExpect(jsonPath("$.upcomingActions[1].escalation").value("L1 · Function Head"))
+                .andExpect(jsonPath("$.upcomingActions[1].status").value("Overdue"))
+                .andExpect(jsonPath("$.upcomingActions[2].id").value("ACT-1001"))
+                .andExpect(jsonPath("$.upcomingActions[2].overdue").value(false))
+                .andExpect(jsonPath("$.upcomingActions[2].escalation").value("Due ≤7d"))
+                .andExpect(jsonPath("$.upcomingActions[2].status").value("Due <7d"));
+
+        // l) Business Unit-wise Comparison API (/api/dashboard/business-unit-comparison & /api/reports/business-unit-comparison) + businessUnitId drill-down
+        BusinessUnitController buController = new BusinessUnitController(
+                new MasterService(buRepo, plantRepo, slocRepo, mtypeRepo, mgroupRepo, null, null, null, null, currentUserService, null, auditService),
+                settingsService,
+                analyticsService
+        );
+        MockMvc buMvc = MockMvcBuilders.standaloneSetup(buController)
+                .setControllerAdvice(new ApiExceptionHandler())
+                .build();
+
+        // Check /api/dashboard/business-unit-comparison returns dynamic BU rows (API, Formulation) + Total row summing to 100%
+        buMvc.perform(get("/api/dashboard/business-unit-comparison"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.businessUnits.length()").value(2))
+                .andExpect(jsonPath("$.businessUnits[0].businessUnitCode").value("API"))
+                .andExpect(jsonPath("$.businessUnits[0].businessUnitId").value(1))
+                .andExpect(jsonPath("$.businessUnits[0].openActions").value(3))
+                .andExpect(jsonPath("$.businessUnits[0].overdueActions").value(2))
+                .andExpect(jsonPath("$.businessUnits[0].consumablesValue").value(800000.0))
+                .andExpect(jsonPath("$.businessUnits[1].businessUnitCode").value("Formulation"))
+                .andExpect(jsonPath("$.businessUnits[1].businessUnitId").value(2))
+                .andExpect(jsonPath("$.businessUnits[1].totalValue").value(120000.0))
+                .andExpect(jsonPath("$.total.share").value(100.0))
+                .andExpect(jsonPath("$.total.openActions").value(3))
+                .andExpect(jsonPath("$.total.overdueActions").value(2))
+                .andExpect(jsonPath("$.total.consumablesValue").value(800000.0));
+
+        // Verify /api/reports/business-unit-comparison alias matches
+        repMvc.perform(get("/api/reports/business-unit-comparison"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.businessUnits.length()").value(2))
+                .andExpect(jsonPath("$.total.share").value(100.0));
+
+        // Verify Business Unit drill-down via GET /api/inventory?businessUnitId=2 (Formulation -> only FG-103)
+        invMvc.perform(get("/api/inventory").param("businessUnitId", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].bu").value("Formulation"))
+                .andExpect(jsonPath("$[0].code").value("FG-103"));
     }
 }
