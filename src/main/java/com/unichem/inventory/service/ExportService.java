@@ -48,6 +48,63 @@ public class ExportService {
     private static final String[] ACT_HEAD = {"ID", "Priority", "Stage", "BU", "Plant", "Category", "Code", "Description", "Batch", "Exception", "Action Type",
             "Action Plan", "Responsible Function", "Responsible Person", "Created", "Target Date", "Days Left", "Escalation", "Closed Date", "Closure", "Remarks"};
 
+    private static final String[] ACTIONS_CSV_HEAD = {
+            "Priority", "Score", "Exception", "Material", "Code", "Category", "Plant", "Batch", "Value",
+            "Age", "Shelf life", "Suggested owner", "Assigned owner", "Action", "Target date", "Status"
+    };
+
+    private static final String[] ACTIONS_CLOSED_CSV_HEAD = {
+            "ID", "Priority", "Material", "Batch", "Exception", "Action Type", "Action Plan",
+            "Function", "Person", "Target Date", "Closed Date", "Days Left", "Escalation", "Stage", "Closure Remarks"
+    };
+
+    private List<Object> actionCsvRow(ActionItem a) {
+        String status = a.getStatus();
+        if (status == null || status.isBlank()) {
+            status = "Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "OPEN";
+        }
+        return Arrays.asList(
+                a.getPriority(),
+                a.getRiskScore() != null ? a.getRiskScore() : 0,
+                a.getException() != null ? a.getException() : "",
+                a.getName() != null ? a.getName() : "",
+                a.getCode() != null ? a.getCode() : "",
+                a.getMatType() != null ? a.getMatType() : "",
+                a.getPlant() != null ? a.getPlant() : "",
+                a.getBatch() != null ? a.getBatch() : "",
+                a.getValueAtRaise() != null ? Math.round(a.getValueAtRaise().doubleValue() * 100.0) / 100.0 : 0.0,
+                a.getAgeDays() != null ? a.getAgeDays() : "",
+                a.getShelfLifeDays() != null ? a.getShelfLifeDays() : "",
+                a.getFunctionName() != null ? a.getFunctionName() : "",
+                a.getPerson() != null ? a.getPerson() : "",
+                a.getPlan() != null ? a.getPlan() : "",
+                a.getTargetDate(),
+                status
+        );
+    }
+
+    private List<Object> actionClosedCsvRow(ActionItem a) {
+        Integer dl = ActionService.daysLeft(a);
+        String esc = ActionService.escalation(a);
+        return Arrays.asList(
+                a.getId() != null ? a.getId() : "",
+                a.getPriority() != null ? a.getPriority() : "",
+                a.getName() != null ? a.getName() : "",
+                a.getBatch() != null ? a.getBatch() : "",
+                a.getException() != null ? a.getException() : "",
+                a.getActionType() != null ? a.getActionType() : "",
+                a.getActionPlan() != null ? a.getActionPlan() : (a.getPlan() != null ? a.getPlan() : ""),
+                a.getFunction() != null ? a.getFunction() : (a.getFunctionName() != null ? a.getFunctionName() : ""),
+                a.getPerson() != null ? a.getPerson() : "",
+                a.getTargetDate(),
+                a.getClosedDate(),
+                dl != null ? dl : "",
+                esc != null ? esc : "",
+                a.getStage() != null ? a.getStage() : "",
+                a.getClosureRemarks() != null ? a.getClosureRemarks() : (a.getRemarks() != null ? a.getRemarks() : "")
+        );
+    }
+
     private List<Object> actRow(ActionItem a) {
         return Arrays.asList(a.getId(), a.getPriority(), a.getStage(), a.getBuCode(), a.getPlant(), a.getMatType(), a.getCode(), a.getName(), a.getBatch(),
                 a.getException(), a.getActionType(), a.getPlan(), a.getFunctionName(), a.getPerson(), a.getCreatedDate(), a.getTargetDate(),
@@ -274,6 +331,16 @@ public class ExportService {
         return book(Map.of("Actions", sheet(ACT_HEAD, l.stream().map(this::actRow).toList())));
     }
 
+    public byte[] actionsCsv(List<ActionItem> list) {
+        audit.log("Exported actions (CSV)", list.size() + " records");
+        return csv(ACTIONS_CSV_HEAD, list.stream().map(this::actionCsvRow).toList());
+    }
+
+    public byte[] actionsClosedCsv(List<ActionItem> list) {
+        audit.log("Exported closed actions (CSV)", list.size() + " records");
+        return csv(ACTIONS_CLOSED_CSV_HEAD, list.stream().map(this::actionClosedCsvRow).toList());
+    }
+
     @SuppressWarnings("unchecked")
     public byte[] report(InventoryService.Filter f) {
         Thresholds t = settings.thresholds();
@@ -313,11 +380,20 @@ public class ExportService {
         List<String> head = "sap".equals(kind) ? ImportService.SAP_COLUMNS : ImportService.APP_COLUMNS;
         List<List<Object>> rows = new ArrayList<>();
         rows.add(new ArrayList<>(head));
-        if ("sap".equals(kind)) rows.add(Arrays.asList("110034501", "Lactose monohydrate IP", "1200", "RM01", "ZRAW", "R007", "KG", "RM25A0141", 1200, 252000,
-                0, 0, 0, 0, 0, 0, 0, 0, "12.01.2025", "11.01.2027", "05.02.2025", "14.10.2026"));
-        else rows.add(Arrays.asList("Formulation", "GOA-1", "ZRAW", "", "", "RM-1102-0045", "Lactose monohydrate IP", "B2201", "KG", "RM01", 1200, 0, 0, 210,
-                "01.08.2026", "", "10.07.2026", "09.07.2028", "Retest", "", "", ""));
+        rows.add(templateSampleRow(kind));
         return book(Map.of("sap".equals(kind) ? "SAP Stock" : "Inventory", rows));
+    }
+
+    public byte[] templateCsv(String kind) {
+        List<String> head = "sap".equals(kind) ? ImportService.SAP_COLUMNS : ImportService.APP_COLUMNS;
+        return csv(head.toArray(String[]::new), List.of(templateSampleRow(kind)));
+    }
+
+    private static List<Object> templateSampleRow(String kind) {
+        if ("sap".equals(kind)) return Arrays.asList("110034501", "Lactose monohydrate IP", "1200", "RM01", "ZRAW", "R007", "KG", "RM25A0141", 1200, 252000,
+                0, 0, 0, 0, 0, 0, 0, 0, "12.01.2025", "11.01.2027", "05.02.2025", "14.10.2026");
+        return Arrays.asList("Formulation", "GOA-1", "ZRAW", "", "", "RM-1102-0045", "Lactose monohydrate IP", "B2201", "KG", "RM01", 1200, 0, 0, 210,
+                "01.08.2026", "", "10.07.2026", "09.07.2028", "Retest", "", "", "");
     }
 
     private static List<List<Object>> sheet(String[] head, List<List<Object>> rows) {

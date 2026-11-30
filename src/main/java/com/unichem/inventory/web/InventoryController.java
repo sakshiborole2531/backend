@@ -2,7 +2,11 @@ package com.unichem.inventory.web;
 
 import com.unichem.inventory.dto.CalcItem;
 import com.unichem.inventory.dto.Dtos.AgingDetailPageDto;
+import com.unichem.inventory.dto.Dtos.ApproveIssuesRequest;
+import com.unichem.inventory.dto.Dtos.BulkDeleteRequest;
+import com.unichem.inventory.dto.Dtos.ClearResultDto;
 import com.unichem.inventory.dto.Dtos.ConsumablePageDto;
+import com.unichem.inventory.dto.Dtos.DataQualityResponseDto;
 import com.unichem.inventory.dto.Dtos.ConsumablesSummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.ExpiryMonitoringPageDto;
 import com.unichem.inventory.dto.Dtos.ExpiryMonitoringSummaryResponseDto;
@@ -638,6 +642,27 @@ public class InventoryController {
     @DeleteMapping("/{id}") @PreAuthorize("hasAuthority('data.edit')")
     public void delete(@PathVariable Long id) { inventory.delete(id); }
 
+    /** Data Entry & Quality: one payload for the summary cards, exception list and approval log. */
+    @GetMapping("/data-quality") @PreAuthorize("hasAnyAuthority('data.edit','data.approve')")
+    public DataQualityResponseDto dataQuality() { return inventory.dataQuality(); }
+
+    @PostMapping("/data-issues/approve") @PreAuthorize("hasAuthority('data.approve')")
+    public DataQualityResponseDto approveIssues(@Valid @RequestBody ApproveIssuesRequest r) {
+        return inventory.approveIssues(r.ids(), r.reason());
+    }
+
+    /** Legacy bulk delete; the frontend must pass the explicit typed confirmation. */
+    @DeleteMapping @PreAuthorize("hasAnyAuthority('data.clear','data.clear.bu')")
+    public ClearResultDto clearAll(@RequestParam(name = "confirm", required = false) String confirm) {
+        return new ClearResultDto(inventory.deleteAllData(confirm));
+    }
+
+    /** Explicit-confirmation bulk delete used by the Data Entry & Quality screen. */
+    @DeleteMapping("/all") @PreAuthorize("hasAnyAuthority('data.clear','data.clear.bu')")
+    public ClearResultDto clearAllConfirmed(@Valid @RequestBody BulkDeleteRequest request) {
+        return new ClearResultDto(inventory.deleteAllData(request.confirmation()));
+    }
+
     @GetMapping("/data-issues") @PreAuthorize("hasAnyAuthority('data.edit','data.approve')")
     public List<Map<String, Object>> issues() { return inventory.dataIssues(); }
 
@@ -871,8 +896,16 @@ public class InventoryController {
         );
     }
 
+    @GetMapping("/template/columns") @PreAuthorize("hasAnyAuthority('import.data','export.data')")
+    public Map<String, List<String>> templateColumns() {
+        return Map.of("sap", ImportService.SAP_COLUMNS, "app", ImportService.APP_COLUMNS);
+    }
+
     @GetMapping("/template/{kind}") @PreAuthorize("hasAnyAuthority('import.data','export.data')")
-    public ResponseEntity<byte[]> template(@PathVariable String kind) {
+    public ResponseEntity<byte[]> template(@PathVariable String kind, @RequestParam(defaultValue = "xlsx") String format) {
+        if ("csv".equalsIgnoreCase(format)) {
+            return csv(export.templateCsv(kind), "sap".equals(kind) ? "Unichem_SAP_Stock_Template.csv" : "Unichem_Inventory_Template.csv");
+        }
         return xlsx(export.template(kind), "sap".equals(kind) ? "Unichem_SAP_Stock_Template.xlsx" : "Unichem_Inventory_Template.xlsx");
     }
 

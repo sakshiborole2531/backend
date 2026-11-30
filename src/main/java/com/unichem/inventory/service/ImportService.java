@@ -53,6 +53,7 @@ public class ImportService {
     private final SettingsService settings;
     private final SnapshotService snapshots;
     private final AuditService audit;
+    private final DataQualityService dataQuality;
 
     /** field → accepted header names. */
     static final Map<String, List<String>> SAPSTOCK = new LinkedHashMap<>();
@@ -532,6 +533,10 @@ public class ImportService {
             settings.update(Map.of("sync.source", l.getSource(), "sync.lastRefresh", java.time.OffsetDateTime.now().toString()), current.require().getUsername());
             if (!"history".equals(effectiveMode)) snapshots.take("auto", null, null);
             audit.log("Imported inventory", safeFileName + " · " + effectiveMode + " · " + added + " added, " + updated + " updated", "inventory", null, null);
+            dataQuality.recordImport(
+                    "history".equals(effectiveMode) ? "Historical snapshot" : "File import",
+                    "history".equals(effectiveMode) ? "HISTORY" : (sap ? "SAPSTOCK" : "APP"),
+                    safeFileName, uniq.size(), current.username().orElse("system"));
         }
         List<ImportRow> preview = built.stream().limit(300).map(b -> {
             InventoryItem r = b.rec();
@@ -627,6 +632,7 @@ public class ImportService {
         settings.update(Map.of("sync.source", src, "sync.lastRefresh", java.time.OffsetDateTime.now().toString()), actor);
         snapshots.take("auto", null, null);
         audit.log("Imported inventory", fileName + " · REPLACE_IN_SCOPE · " + added + " added", "inventory", null, actor);
+        dataQuality.recordImport("Automatic SAP import", "AUTOMATIC_SAP", fileName, uniq.size(), actor);
 
         List<ImportRow> preview = built.stream().limit(300).map(b -> {
             InventoryItem r = b.rec();

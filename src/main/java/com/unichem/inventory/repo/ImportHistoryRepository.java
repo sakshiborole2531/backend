@@ -10,5 +10,6 @@ import java.util.List;
 public interface ImportHistoryRepository extends JpaRepository<ImportHistory, Long> {
     Page<ImportHistory> findAllByOrderByImportStartedAtDesc(Pageable pageable);
     Page<ImportHistory> findByConfigurationIdOrderByImportStartedAtDesc(Long configurationId, Pageable pageable);
+    java.util.Optional<ImportHistory> findTopByOrderByImportStartedAtDesc();
     List<ImportHistory> findTop50ByOrderByImportStartedAtDesc();
 }

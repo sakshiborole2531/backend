@@ -71,6 +71,7 @@ class AutomaticImportTest {
     @Mock private SettingsService settingsService;
     @Mock private SnapshotService snapshotService;
     @Mock private AuditService auditService;
+    @Mock private DataQualityService dataQualityService;
 
     private CurrentUserService currentUserService;
     private MasterLookup masterLookup;
@@ -116,7 +117,7 @@ class AutomaticImportTest {
         masterLookup = new MasterLookup(plantRepo, buRepo, mtypeRepo, mgroupRepo, slocRepo);
         calcService = new CalcService();
         importService = new ImportService(inventoryRepo, actionRepo, syncLogRepo, masterLookup,
-                currentUserService, calcService, settingsService, snapshotService, auditService);
+                currentUserService, calcService, settingsService, snapshotService, auditService, dataQualityService);
         automaticImportService = new AutomaticImportService(
                 configRepo, historyRepo, plantRepo, importService, currentUserService, auditService,
                 null, tempDir.toString() + ";C:\\Inventory_Sap");
@@ -595,8 +596,9 @@ class AutomaticImportTest {
 
         mockMvc.perform(get("/api/automatic-import/history"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.content.length()").value(1))
-                .andExpect(jsonPath("$.content[0].fileName").value("SAP_Inventory.xlsx"));
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].fileName").value("SAP_Inventory.xlsx"))
+                .andExpect(jsonPath("$[0].importedAt").isNotEmpty());
 
         Long historyId = historyStore.keySet().iterator().next();
         mockMvc.perform(get("/api/automatic-import/history/" + historyId))
@@ -688,7 +690,7 @@ class AutomaticImportTest {
                 "sync.source", "SAP Stock"
         ));
 
-        InventoryService invService = new InventoryService(inventoryRepo, actionRepo, calcService, settingsService, currentUserService, masterLookup, auditService);
+        InventoryService invService = new InventoryService(inventoryRepo, actionRepo, calcService, settingsService, currentUserService, masterLookup, auditService, dataQualityService);
         ActionService actService = new ActionService(actionRepo, inventoryRepo, invService, calcService, settingsService, currentUserService, auditService);
         AnalyticsService analyticsService = new AnalyticsService(invService, actService, settingsService, plantRepo, buRepo, currentUserService);
         ExportService exportService = new ExportService(invService, actService, analyticsService, settingsService, auditService);
@@ -791,7 +793,7 @@ class AutomaticImportTest {
         hiddenItem.setUnitCost(new java.math.BigDecimal("100"));
         inventoryStore.put(999L, hiddenItem);
 
-        InventoryService invService = new InventoryService(inventoryRepo, actionRepo, calcService, settingsService, currentUserService, masterLookup, auditService);
+        InventoryService invService = new InventoryService(inventoryRepo, actionRepo, calcService, settingsService, currentUserService, masterLookup, auditService, dataQualityService);
         ActionService actService = new ActionService(actionRepo, inventoryRepo, invService, calcService, settingsService, currentUserService, auditService);
         AnalyticsService analyticsService = new AnalyticsService(invService, actService, settingsService, plantRepo, buRepo, currentUserService);
         ExportService expService = new ExportService(invService, actService, analyticsService, settingsService, auditService);

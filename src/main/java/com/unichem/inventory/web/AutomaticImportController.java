@@ -4,10 +4,11 @@ import com.unichem.inventory.dto.Dtos.*;
 import com.unichem.inventory.service.AutomaticImportService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
-import org.springframework.data.domain.Page;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
 
 /**
  * REST Controller for Automatic Daily SAP Inventory Import configuration, execution, status, and history.
@@ -86,15 +87,16 @@ public class AutomaticImportController {
     }
 
     /**
-     * Get import history (paginated & sorted by importStartedAt DESC)
+     * Get import history as the array the existing Data Entry & Quality and Import screens consume.
+     * Pagination parameters remain accepted for compatibility; the newest 200 rows are returned.
      * GET /api/automatic-import/history
      */
     @GetMapping("/history")
     @PreAuthorize("hasAnyAuthority('sap.config','masters.edit','import.data','audit.view')")
-    public ResponseEntity<Page<ImportHistoryDto>> getHistory(
+    public ResponseEntity<List<ImportHistoryDto>> getHistory(
             @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "20") int size) {
-        return ResponseEntity.ok(automaticImportService.getHistory(page, size));
+            @RequestParam(defaultValue = "200") int size) {
+        return ResponseEntity.ok(automaticImportService.getHistory(page, size).getContent());
     }
 
     /**

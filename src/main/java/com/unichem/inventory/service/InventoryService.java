@@ -28,6 +28,7 @@ public class InventoryService {
     private final CurrentUserService current;
     private final MasterLookup lookup;
     private final AuditService audit;
+    private final DataQualityService dataQuality;
 
     /** The 6 goods categories shown on the Inventory by Category screen (all MAT_TYPES except Consumable). */
     public static final List<String> GOODS_CATEGORIES = List.of(
@@ -2259,6 +2260,7 @@ public class InventoryService {
             throw new IllegalArgumentException("A record for plant " + it.getPlant() + ", material " + it.getCode() + ", batch " + it.getBatch() + " already exists");
         repo.save(it);
         audit.log("Record added", it.getPlant() + " · " + it.getCode() + " · " + it.getBatch(), "inventory", String.valueOf(it.getId()), null);
+        dataQuality.syncInventoryItem(it.getId());
         return calc.calc(it, settings.thresholds());
     }
 
@@ -2276,6 +2278,7 @@ public class InventoryService {
             actions.findByItemKey(oldKey).forEach(a -> a.setItemKey(newKey));   // keep actions linked
         }
         audit.log("Record updated", it.getPlant() + " · " + it.getCode() + " · " + it.getBatch(), "inventory", String.valueOf(id), null);
+        dataQuality.syncInventoryItem(id);
         return calc.calc(it, settings.thresholds());
     }
 
@@ -2284,6 +2287,7 @@ public class InventoryService {
         InventoryItem it = repo.findById(id).orElseThrow(() -> new NotFoundException("Inventory record " + id + " not found"));
         current.requireScope(it.getPlant());
         repo.delete(it);
+        dataQuality.resolveExceptionsForInventory(id);
         audit.log("Record deleted", it.getPlant() + " · " + it.getCode() + " · " + it.getBatch(), "inventory", String.valueOf(id), null);
     }
 
@@ -2297,6 +2301,11 @@ public class InventoryService {
         BigDecimal u = nz(r.unrestrictedQty()), q = nz(r.qualityQty()), b = nz(r.blockedQty());
         if (r.mfgDate() != null && r.expiryDate() != null && r.expiryDate().isBefore(r.mfgDate()))
             throw new IllegalArgumentException("SLED/BBD cannot be earlier than the Date of Manufacture");
+        if (b.signum() > 0 && (r.blockReason() == null || r.blockReason().isBlank()))
+            throw new IllegalArgumentException("Block reason is required when blocked quantity is present");
+        Optional<StorageLocation> location = ctx.sloc(r.storageLoc(), p.getName());
+        if (r.storageLoc() != null && !r.storageLoc().isBlank() && location.isEmpty())
+            throw new IllegalArgumentException("Storage location \"" + r.storageLoc() + "\" is not in the storage location master");
         it.setPlant(p.getName());
         it.setBuCode(p.getBuCode());
         it.setMatType(cat);
@@ -2309,7 +2318,7 @@ public class InventoryService {
         it.setName(r.name().trim());
         it.setBatch(r.batch() == null ? "" : r.batch().trim());
         it.setUom(trim(r.uom()));
-        it.setStorageLoc(ctx.sloc(r.storageLoc(), p.getName()).map(StorageLocation::getName).orElse(trim(r.storageLoc())));
+        it.setStorageLoc(location.map(StorageLocation::getName).orElse(trim(r.storageLoc())));
         it.setUnrestrictedQty(u); it.setQualityQty(q); it.setBlockedQty(b);
         it.setUnitCost(r.unitCost());
         it.setReceiptDate(r.receiptDate()); it.setLyingSince(r.lyingSince()); it.setMfgDate(r.mfgDate());
@@ -2322,21 +2331,39 @@ public class InventoryService {
     private static BigDecimal nz(BigDecimal v) { return v == null ? BigDecimal.ZERO : v; }
     private static String trim(String s) { return s == null || s.isBlank() ? null : s.trim(); }
 
-    /** Data quality exceptions — incomplete data weakens aging, expiry and value KPIs. */
-    @Transactional(readOnly = true)
-    public List<Map<String, Object>> dataIssues() {
-        List<Map<String, Object>> out = new ArrayList<>();
+    /** Backward-compatible alias; detection rules now live in DataQualityService. Needs a writable
+     * transaction so a database that already contains inventory can be backfilled on first load. */
+    @Transactional
+    public List<Map<String, Object>> dataIssues() { return dataQuality.legacyIssues(); }
+
+    /** Single backend call for the existing Angular Data Entry & Quality screen. The legacy payload
+     * recalculates exceptions, so the outer transaction must not be read-only. */
+    @Transactional
+    public DataQualityResponseDto dataQuality() { return dataQuality.legacyResponse(); }
+
+    /** Approves the selected exception rows through the audited approval service. */
+    @Transactional
+    public DataQualityResponseDto approveIssues(List<Long> ids, String reason) {
+        dataQuality.approve(ids, reason);
+        return dataQuality.legacyResponse();
+    }
+
+    /** Deletes every visible inventory record; full delete needs data.clear, scoped delete needs data.clear.bu. */
+    @Transactional
+    public long deleteAllData(String confirmation) {
+        if (confirmation == null || !"DELETE ALL".equalsIgnoreCase(confirmation.trim()))
+            throw new IllegalArgumentException("Type DELETE ALL to confirm bulk deletion");
+        current.requirePerm("data.clear", "data.clear.bu");
+        long before = repo.count();
+        boolean full = current.can("data.clear");
         Set<String> visible = current.visiblePlants();
-        for (CalcItem x : calculated(null)) {
-            List<String> msgs = new ArrayList<>();
-            if (x.unitCost() == 0) msgs.add("Unit cost missing / zero — value cannot be computed");
-            if (x.receiptDate() == null && x.lyingSince() == null) msgs.add("GR Posting Date missing — age cannot be computed");
-            if (x.matType() != null && SHELF_TYPES.contains(x.matType()) && x.expiryDate() == null) msgs.add("SLED/BBD missing — expiry cannot be monitored");
-            if (x.qty() <= 0) msgs.add("Zero stock quantity");
-            if (x.mfgDate() != null && x.expiryDate() != null && x.expiryDate().isBefore(x.mfgDate())) msgs.add("SLED/BBD earlier than Date of Manufacture");
-            if (!visible.contains(x.plant())) msgs.add("Plant not in plant master");
-            for (String m : msgs) out.add(Map.of("id", x.id(), "code", x.code(), "batch", x.batch(), "plant", x.plant(), "issue", m));
-        }
-        return out;
+        List<InventoryItem> scoped = full ? repo.findAll() : repo.findAll().stream()
+                .filter(i -> visible.contains(i.getPlant())).toList();
+        if (scoped.isEmpty()) return 0;
+        repo.deleteAllInBatch(scoped);
+        long deleted = before - repo.count();
+        audit.log("Bulk inventory delete", deleted + " record(s) · " + (full ? "all plants" : "authorized plants"),
+                "inventory", null, current.username().orElse(null));
+        return deleted;
     }
 }

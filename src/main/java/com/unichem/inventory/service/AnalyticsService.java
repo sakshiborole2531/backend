@@ -797,7 +797,7 @@ public class AnalyticsService {
             Map<String, Object> viewMap = actions.view(a);
             Integer dl = (Integer) viewMap.get("daysLeft");
             boolean isOverdue = Boolean.TRUE.equals(viewMap.get("overdue"));
-            String esc = (String) viewMap.get("escalation");
+            String esc = ActionService.escalation(a);
             boolean canUpd = Boolean.TRUE.equals(viewMap.get("canUpdate"));
             boolean canCls = Boolean.TRUE.equals(viewMap.get("canClose"));
 

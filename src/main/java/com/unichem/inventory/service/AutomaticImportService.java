@@ -905,7 +905,9 @@ public class AutomaticImportService {
                 h.getStatus(),
                 h.getErrorMessage(),
                 h.getExecutedBy(),
-                h.getExecutionDuration()
+                h.getExecutionDuration(),
+                h.getImportCompletedAt() == null ? h.getImportStartedAt() : h.getImportCompletedAt(),
+                h.getErrorMessage()
         );
     }
 }

@@ -34,6 +34,75 @@ public final class Dtos {
             LocalDate receiptDate, LocalDate lyingSince, LocalDate mfgDate, LocalDate expiryDate, String dateType,
             LocalDate lastIssueDate, String blockReason, String remarks) {}
 
+    /** Data Entry & Quality — backend-driven summary, exception list and approval log. */
+    /** `id` is the exception id; `inventoryId` is kept so the existing Fix action still opens the record. */
+    public record DataIssueDto(long id, long inventoryId, Long exceptionId, String code, String batch, String plant,
+                               String issue, String source, boolean approved, String exceptionType, String status,
+                               String createdDate, String approvedDate) {}
+    public record ImportSourceDto(String source, String sourceFileName, String importType, String importedAt,
+                                  long recordsImported, long exceptionsGenerated) {}
+    /** Field names requested by the Data Entry & Quality screen are kept alongside the legacy aliases. */
+    public record DataQualitySummaryDto(long records, long batches, long exceptions, long exceptionTypes,
+                                        long cleared, String dataSource, String sourceFileName, String importType,
+                                        String importedAt, long recordsImported, long exceptionsGenerated,
+                                        long totalRecords, long totalMaterials, long totalExceptions,
+                                        long clearedByLotApproval, long approvedLots,
+                                        String dataSourceFileName, String dataSourceStatus, String lastSyncDateTime) {}
+    public record ExceptionSummaryDto(String exceptionType, String description, long count) {}
+    public record ExceptionRecordDto(Long id, Long inventoryId, Long recordId, String code, String batch, String plant,
+                                     String issue, String message, String exceptionType, String source, String status,
+                                     String createdDate, String approvedDate, String approvedBy, String reason,
+                                     boolean approved) {}
+    public record ExceptionApprovalHistoryDto(Long id, Long exceptionId, String source, String exception,
+                                              String reason, String requester, String approver, String status,
+                                              String createdDate, String approvedDate) {}
+    public record DataSourceDto(String fileName, String source, String importDate, String importStatus, int warningCount) {}
+    public record ApprovedLotDto(Long id, String lot, String source, List<String> exceptions, String reason,
+                                 String requester, String status, String createdDate, String approvedDate,
+                                 String updatedDate) {}
+    /** Approval-log shape used by the Data Entry & Quality screen (lot = batch). */
+    public record ExceptionApprovalDto(Long id, Long exceptionId, String code, String batch, String source,
+                                       String exception, String reason, String requester, String status,
+                                       String approvedAt, String approver, String createdDate) {}
+    public record DataQualityResponseDto(DataQualitySummaryDto summary, List<DataIssueDto> issues,
+                                         List<ExceptionApprovalDto> approvals) {}
+    public record ApproveIssuesRequest(@NotEmpty List<Long> ids, String reason) {}
+    public record ApproveExceptionsRequest(@NotEmpty List<Long> exceptionIds, String reason) {}
+    public record ApprovalResultDto(int approvedCount, List<Long> approvedIds) {}
+    public record RevokeLotRequest(@NotBlank String lot, String source, String plant, String reason) {}
+    public record RevokeResultDto(int revokedCount, List<Long> approvalIds) {}
+    public record ClearResultDto(long deleted) {}
+    public record BulkDeleteRequest(@NotBlank String confirmation) {}
+    /** Data Entry & Quality field names; mapped to InventoryRequest by DataQualityService. */
+    public record DataQualityRecordRequest(
+            @NotBlank String plant,
+            @NotBlank String materialCategory,
+            String storageLocation,
+            @NotBlank @Size(max = 40) String materialCode,
+            @NotBlank @Size(max = 200) String materialDescription,
+            @Size(max = 40) String batchLot,
+            String uom,
+            @NotNull @PositiveOrZero BigDecimal unitCost,
+            @PositiveOrZero BigDecimal unrestrictedQty,
+            @PositiveOrZero BigDecimal qualityInspectionQty,
+            @PositiveOrZero BigDecimal blockedQty,
+            String blockReason,
+            LocalDate grPostingDate,
+            LocalDate lyingSince,
+            LocalDate lastPostingDate,
+            LocalDate dateOfManufacture,
+            LocalDate sledBbd,
+            String dateType,
+            String remarks) {
+        /** Maps the Data Entry & Quality field names onto the existing inventory contract. */
+        public InventoryRequest toInventoryRequest() {
+            return new InventoryRequest(plant, materialCategory, null, null, materialCode, materialDescription,
+                    batchLot, uom, storageLocation, unrestrictedQty, qualityInspectionQty, blockedQty, unitCost,
+                    grPostingDate, lyingSince, dateOfManufacture, sledBbd, dateType, lastPostingDate, blockReason, remarks);
+        }
+    }
+    public record PagedResponse<T>(List<T> records, long totalElements, int page, int size, int totalPages) {}
+
     public record ActionRequest(Long inventoryId, String name, String exception, @NotBlank String actionType,
                                 @Pattern(regexp = "P[123]") String priority, @NotBlank String functionName, String person,
                                 @NotBlank @Size(max = 1000) String plan, LocalDate targetDate, String stage, String remarks) {}
@@ -357,7 +426,9 @@ public final class Dtos {
             String status,
             String errorMessage,
             String executedBy,
-            long executionDuration) {}
+            long executionDuration,
+            java.time.OffsetDateTime importedAt,
+            String errorDetails) {}
 
     // ---------- Multi-level PDF & Live Preview Report DTOs ----------
     public record ReportFilterRequest(
@@ -1326,4 +1397,250 @@ public final class Dtos {
             List<BusinessUnitComparisonRowDto> rows,
             BusinessUnitComparisonRowDto total,
             BusinessUnitComparisonRowDto totalRow) {}
+
+    // ---------- Action Management Enhanced DTOs ----------
+    public record AssignOwnerRequest(
+            Long inventoryId,
+            Long exceptionId,
+            String actionId,
+            String ownerId,
+            String owner,
+            String person,
+            LocalDate targetDate,
+            String action,
+            String recommendation,
+            String plan,
+            String actionType,
+            String functionName,
+            String remarks) {}
+
+    public record ActionUpdateRequest(
+            String owner,
+            String person,
+            String ownerId,
+            LocalDate targetDate,
+            String action,
+            String plan,
+            String actionType,
+            String functionName,
+            String remarks,
+            String priority) {}
+
+    public record ActionCompleteRequest(
+            String closureRemarks,
+            String closure,
+            String outcome,
+            LocalDate closedDate,
+            String closedBy) {}
+
+    public record ActionEscalateRequest(
+            String escalationStatus,
+            String escalationLevel,
+            String escalationRemarks,
+            String remarks) {}
+
+    public record ActionDto(
+            String actionId,
+            String id,
+            Long inventoryId,
+            String itemKey,
+            String material,
+            String name,
+            String materialCode,
+            String code,
+            String category,
+            String matType,
+            String plant,
+            String buCode,
+            String bu,
+            String department,
+            String dept,
+            String stockStatus,
+            String batch,
+            String materialBatch,
+            java.math.BigDecimal value,
+            java.math.BigDecimal valueAtRaise,
+            String priority,
+            Integer riskScore,
+            String exceptionReasons,
+            String exception,
+            String owner,
+            String person,
+            Long personId,
+            String ownerId,
+            String function,
+            String functionName,
+            String actionType,
+            String action,
+            String plan,
+            String actionPlan,
+            String remarks,
+            String stage,
+            String status,
+            LocalDate createdDate,
+            java.time.OffsetDateTime createdAt,
+            LocalDate targetDate,
+            Integer daysLeft,
+            boolean overdue,
+            int daysOverdue,
+            Boolean escalation,
+            String escalationStatus,
+            String escalationLevel,
+            String escalatedBy,
+            java.time.OffsetDateTime escalatedAt,
+            String escalationRemarks,
+            java.time.OffsetDateTime assignedAt,
+            String assignedBy,
+            LocalDate closedDate,
+            java.time.OffsetDateTime closedAt,
+            String closedBy,
+            String closureRemarks,
+            String closure,
+            Integer ageDays,
+            Integer shelfLifeRemaining,
+            boolean canUpdate,
+            boolean canClose) {}
+
+    public record ActionPageDto(
+            List<ActionDto> content,
+            int page,
+            int size,
+            long totalElements,
+            int totalPages,
+            long openCount,
+            long overdueCount,
+            long closedCount) {}
+
+    public record ActionPipelineResponseDto(
+            long prioritized,
+            long owned,
+            long inAction,
+            long closed,
+            long open,
+            long dueWithin7Days,
+            long overdue,
+            long closedMTD,
+            long closedMtd) {}
+
+    public record OwnershipFunctionSummaryDto(
+            String function,
+            long open,
+            long overdue,
+            long closed,
+            long total) {}
+
+    public record NewActionRequest(
+            Long inventoryId,
+            String priority,
+            String exception,
+            String actionType,
+            String actionPlan,
+            String plan,
+            String function,
+            String functionName,
+            Long personId,
+            String person,
+            LocalDate targetDate,
+            Boolean escalation,
+            String escalationLevel,
+            String remarks) {}
+
+    public record ActionExceptionItemDto(
+            Long inventoryId,
+            Long id,
+            String material,
+            String name,
+            String materialCode,
+            String code,
+            String category,
+            String matType,
+            String plant,
+            String buCode,
+            String bu,
+            String department,
+            String dept,
+            String stockStatus,
+            String batch,
+            double value,
+            double inventoryValue,
+            String priority,
+            int riskScore,
+            List<String> exceptionReasons,
+            String exception,
+            Integer age,
+            Integer ageDays,
+            Integer shelfLifeRemaining,
+            Integer rsl,
+            String status,
+            String suggestedFunction,
+            String suggestedActionType,
+            String suggestedPlan,
+            String suggestedOwner) {}
+
+    public record ActionExceptionPageDto(
+            List<ActionExceptionItemDto> content,
+            int page,
+            int size,
+            long totalElements,
+            int totalPages,
+            long totalCount,
+            long p1Count,
+            long p2Count,
+            long p3Count) {}
+
+    public record ActionDashboardCountsDto(
+            long totalAwaitingOwner,
+            long awaitingOwner,
+            long p1Count,
+            long p1,
+            long p2Count,
+            long p2,
+            long p3Count,
+            long p3,
+            long openActions,
+            long open,
+            long overdueActions,
+            long overdue,
+            long escalatedActions,
+            long escalated,
+            long closedThisMonth,
+            long closedMtd,
+            long totalClosed,
+            long closed,
+            long totalActions,
+            double closureRate,
+            long closureRateRounded) {}
+
+    public record ActionFilterRequest(
+            String bu,
+            String plant,
+            String department,
+            String category,
+            String stockStatus,
+            String priority,
+            String owner,
+            String status,
+            String stage,
+            String function,
+            String due,
+            Long personId,
+            String escalationStatus,
+            Boolean overdue,
+            String q,
+            String materialCode,
+            String batch,
+            String material,
+            Integer page,
+            Integer size,
+            String sortBy,
+            String sortDirection) {
+
+        public ActionFilterRequest(
+                String bu, String plant, String department, String category, String stockStatus,
+                String priority, String owner, String status, String escalationStatus, Boolean overdue,
+                String q, String materialCode, String batch, String material,
+                Integer page, Integer size, String sortBy, String sortDirection) {
+            this(bu, plant, department, category, stockStatus, priority, owner, status, null, null, null, null, escalationStatus, overdue, q, materialCode, batch, material, page, size, sortBy, sortDirection);
+        }
+    }
 }

@@ -1,29 +1,30 @@
 package com.unichem.inventory.service;
 
-import com.unichem.inventory.domain.ActionItem;
-import com.unichem.inventory.domain.AppUser;
-import com.unichem.inventory.domain.InventoryItem;
+import com.unichem.inventory.domain.*;
 import com.unichem.inventory.dto.CalcItem;
-import com.unichem.inventory.dto.Dtos.ActionRequest;
-import com.unichem.inventory.dto.Dtos.CloseRequest;
+import com.unichem.inventory.dto.Dtos.*;
 import com.unichem.inventory.dto.Thresholds;
-import com.unichem.inventory.repo.ActionItemRepository;
-import com.unichem.inventory.repo.InventoryItemRepository;
+import com.unichem.inventory.repo.*;
 import com.unichem.inventory.web.NotFoundException;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
 /** Ownership → Action → Closure workflow with escalation and own-function authorization. */
 @Service
-@RequiredArgsConstructor
 public class ActionService {
     private final ActionItemRepository repo;
     private final InventoryItemRepository inventory;
@@ -32,16 +33,55 @@ public class ActionService {
     private final SettingsService settings;
     private final CurrentUserService current;
     private final AuditService audit;
+    private final ResponsibleFunctionRepository functionRepo;
+    private final ResponsiblePersonRepository personRepo;
+
+    public ActionService(
+            ActionItemRepository repo,
+            InventoryItemRepository inventory,
+            InventoryService inv,
+            CalcService calc,
+            SettingsService settings,
+            CurrentUserService current,
+            AuditService audit) {
+        this(repo, inventory, inv, calc, settings, current, audit, null, null);
+    }
+
+    @Autowired
+    public ActionService(
+            ActionItemRepository repo,
+            InventoryItemRepository inventory,
+            InventoryService inv,
+            CalcService calc,
+            SettingsService settings,
+            CurrentUserService current,
+            AuditService audit,
+            @Autowired(required = false) ResponsibleFunctionRepository functionRepo,
+            @Autowired(required = false) ResponsiblePersonRepository personRepo) {
+        this.repo = repo;
+        this.inventory = inventory;
+        this.inv = inv;
+        this.calc = calc;
+        this.settings = settings;
+        this.current = current;
+        this.audit = audit;
+        this.functionRepo = functionRepo;
+        this.personRepo = personRepo;
+    }
 
     public static boolean overdue(ActionItem a) {
-        return !"Closed".equals(a.getStage()) && a.getTargetDate() != null && a.getTargetDate().isBefore(LocalDate.now());
+        return !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus())
+                && a.getTargetDate() != null && a.getTargetDate().isBefore(LocalDate.now());
     }
+
     public static Integer daysLeft(ActionItem a) {
         return a.getTargetDate() == null ? null : (int) ChronoUnit.DAYS.between(LocalDate.now(), a.getTargetDate());
     }
+
     /** Overdue → L1 Function Head; overdue more than 14 days → L2 Plant Head. */
     public static String escalation(ActionItem a) {
-        if ("Closed".equals(a.getStage())) return "";
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) return "";
+        if (a.getEscalationStatus() != null && !a.getEscalationStatus().isBlank()) return a.getEscalationStatus();
         Integer d = daysLeft(a);
         if (d == null) return "No target date";
         if (d < -14) return "L2 · Plant Head";
@@ -78,6 +118,34 @@ public class ActionService {
         return new String[]{"Other approved corrective action", ""};
     }
 
+    public static Sort resolveSort(String sortBy, String sortDirection) {
+        String dir = (sortDirection != null && "desc".equalsIgnoreCase(sortDirection)) ? "desc" : "asc";
+        String prop = switch (sortBy == null ? "" : sortBy.trim().toLowerCase()) {
+            case "id", "actionid" -> "id";
+            case "material", "name" -> "name";
+            case "materialcode", "code" -> "code";
+            case "category", "mattype" -> "matType";
+            case "plant" -> "plant";
+            case "bucode", "bu" -> "buCode";
+            case "department", "dept" -> "department";
+            case "stockstatus" -> "stockStatus";
+            case "batch" -> "batch";
+            case "value", "valueatraise" -> "valueAtRaise";
+            case "priority" -> "priority";
+            case "riskscore", "score" -> "riskScore";
+            case "targetdate" -> "targetDate";
+            case "createddate", "createdat" -> "createdDate";
+            case "closeddate" -> "closedDate";
+            case "status" -> "status";
+            case "stage" -> "stage";
+            case "owner", "person" -> "person";
+            case "agedays", "age" -> "ageDays";
+            case "shelflifedays", "shelflife", "rsl" -> "shelfLifeDays";
+            default -> "targetDate";
+        };
+        return "desc".equalsIgnoreCase(dir) ? Sort.by(prop).descending() : Sort.by(prop).ascending();
+    }
+
     /** Actions the user may see (scope + active plants). */
     @Transactional(readOnly = true)
     public List<ActionItem> visible() {
@@ -93,11 +161,11 @@ public class ActionService {
     /** Exceptions awaiting ownership: flagged records with no open action, ranked by risk score. */
     @Transactional(readOnly = true)
     public List<Map<String, Object>> queue(String prio) {
-        Set<String> open = repo.findAll().stream().filter(a -> !"Closed".equals(a.getStage()) && a.getItemKey() != null)
+        Set<String> open = repo.findAll().stream().filter(a -> !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus()) && a.getItemKey() != null)
                 .map(ActionItem::getItemKey).collect(Collectors.toSet());
         return inv.calculated(null).stream()
                 .filter(x -> !x.realFlags().isEmpty() && !open.contains(x.itemKey()))
-                .filter(x -> prio == null || "All".equals(prio) || prio.equals(x.prio()))
+                .filter(x -> prio == null || "All".equalsIgnoreCase(prio) || prio.equalsIgnoreCase(x.prio()))
                 .sorted(Comparator.comparingInt(CalcItem::score).reversed())
                 .map(x -> {
                     String[] s = suggest(x);
@@ -107,7 +175,7 @@ public class ActionService {
                 }).toList();
     }
 
-    private boolean canAct(ActionItem a, String kind) {
+    public boolean canAct(ActionItem a, String kind) {
         AppUser u = current.require();
         Set<String> p = current.permissions(u);
         if (p.contains("action." + kind)) return true;
@@ -115,7 +183,7 @@ public class ActionService {
                 ((u.getFunctionName() != null && u.getFunctionName().equals(a.getFunctionName())) || (u.getName() != null && u.getName().equals(a.getPerson())));
     }
 
-    private ActionItem load(String id) {
+    public ActionItem load(String id) {
         ActionItem a = repo.findById(id).orElseThrow(() -> new NotFoundException("Action " + id + " not found"));
         if (a.getPlant() != null && !current.inScope(a.getPlant())) throw new AccessDeniedException("Action is outside your data access");
         return a;
@@ -128,19 +196,27 @@ public class ActionService {
         ActionItem a = new ActionItem();
         a.setId(String.format("ACT-%04d", repo.nextSeq()));
         a.setCreatedBy(me.getUsername());
+        a.setCreatedAt(OffsetDateTime.now());
         if (r.inventoryId() != null) {
             InventoryItem it = inventory.findById(r.inventoryId()).orElseThrow(() -> new NotFoundException("Inventory record not found"));
             current.requireScope(it.getPlant());
             CalcItem x = calc.calc(it, settings.thresholds());
             if (!repo.findByItemKeyAndStageNot(x.itemKey(), "Closed").isEmpty())
                 throw new IllegalStateException("This batch already has an open action");
+            a.setInventoryId(it.getId());
             a.setItemKey(x.itemKey()); a.setBuCode(x.bu()); a.setPlant(x.plant()); a.setCode(x.code()); a.setName(x.name());
             a.setBatch(x.batch()); a.setMatType(x.matType()); a.setValueAtRaise(BigDecimal.valueOf(Math.round(x.value() * 100) / 100.0));
+            a.setDepartment(it.getDepartment());
+            a.setStockStatus(x.statuses().isEmpty() ? "Available" : String.join(", ", x.statuses()));
+            a.setRiskScore(x.score());
+            a.setAgeDays(x.age());
+            a.setShelfLifeDays(x.rsl());
             if (r.exception() == null) { Thresholds t = settings.thresholds(); a.setException(x.realFlags().stream().map(f -> CalcService.flagLabel(f, t)).collect(Collectors.joining(", "))); }
         } else {
             a.setItemKey(""); a.setName(r.name() == null || r.name().isBlank() ? "General action" : r.name());
         }
         fill(a, r);
+        a.setStatus("Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "Prioritized".equalsIgnoreCase(a.getStage()) ? "AWAITING_OWNER" : "OPEN");
         repo.save(a);
         audit.log("Action created", a.getId() + " · " + a.getName() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", a.getId(), null);
         return a;
@@ -150,9 +226,12 @@ public class ActionService {
     public ActionItem update(String id, ActionRequest r) {
         ActionItem a = load(id);
         if (!canAct(a, "update")) throw new AccessDeniedException("You can update only actions owned by your function");
-        if ("Closed".equals(a.getStage())) throw new IllegalStateException("Closed actions cannot be edited — reopen first");
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
+            throw new IllegalStateException("Closed actions cannot be edited — reopen first");
+        }
         if (r.name() != null && (a.getItemKey() == null || a.getItemKey().isEmpty())) a.setName(r.name());
         fill(a, r);
+        a.setStatus("Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "Prioritized".equalsIgnoreCase(a.getStage()) ? "AWAITING_OWNER" : "OPEN");
         audit.log("Action updated", a.getId() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", id, null);
         return a;
     }
@@ -163,20 +242,25 @@ public class ActionService {
         a.setPriority(r.priority() == null ? "P3" : r.priority());
         a.setFunctionName(r.functionName());
         a.setPerson(r.person() == null || r.person().isBlank() ? null : r.person().trim());
+        a.setOwnerId(a.getPerson());
         a.setPlan(r.plan().trim());
         a.setTargetDate(r.targetDate());
         a.setRemarks(r.remarks());
-        // Stage moves automatically to Owned once function, person and target date are set
-        if ("In Action".equals(r.stage())) a.setStage("In Action");
+        if ("In Action".equalsIgnoreCase(r.stage())) a.setStage("In Action");
         else a.setStage(a.getPerson() != null && a.getTargetDate() != null ? "Owned" : "Prioritized");
+        if (a.getPerson() != null && a.getAssignedAt() == null) {
+            a.setAssignedAt(OffsetDateTime.now());
+            a.setAssignedBy(current.username().orElse("System"));
+        }
     }
 
     @Transactional
     public ActionItem start(String id) {
         ActionItem a = load(id);
         if (!canAct(a, "update")) throw new AccessDeniedException("You don't have permission to change this action");
-        if (!"Owned".equals(a.getStage()) && !"Prioritized".equals(a.getStage())) throw new IllegalStateException("Only owned actions can be started");
+        if (!"Owned".equalsIgnoreCase(a.getStage()) && !"Prioritized".equalsIgnoreCase(a.getStage())) throw new IllegalStateException("Only owned actions can be started");
         a.setStage("In Action");
+        a.setStatus("OPEN");
         audit.log("Action started", id, "action", id, null);
         return a;
     }
@@ -185,8 +269,11 @@ public class ActionService {
     public ActionItem close(String id, CloseRequest r) {
         ActionItem a = load(id);
         if (!canAct(a, "close")) throw new AccessDeniedException("You can close only actions owned by your function");
-        if ("Closed".equals(a.getStage())) throw new IllegalStateException("Action is already closed");
-        a.setStage("Closed"); a.setClosedDate(r.closedDate());
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) throw new IllegalStateException("Action is already closed");
+        a.setStage("Closed");
+        a.setStatus("CLOSED");
+        a.setClosedDate(r.closedDate());
+        a.setClosedAt(OffsetDateTime.now());
         a.setClosure(r.outcome() + " — " + r.closure().trim());
         a.setClosedBy(current.require().getName());
         audit.log("Action closed", id + " · " + r.outcome(), "action", id, null);
@@ -199,7 +286,12 @@ public class ActionService {
         if (!canAct(a, "update")) throw new AccessDeniedException("You don't have permission to change this action");
         if (a.getItemKey() != null && !a.getItemKey().isEmpty() && repo.findByItemKeyAndStageNot(a.getItemKey(), "Closed").stream().anyMatch(o -> !o.getId().equals(id)))
             throw new IllegalStateException("Another open action exists for this batch");
-        a.setStage("Owned"); a.setClosedDate(null); a.setClosure(null); a.setClosedBy(null);
+        a.setStage("Owned");
+        a.setStatus("OPEN");
+        a.setClosedDate(null);
+        a.setClosedAt(null);
+        a.setClosure(null);
+        a.setClosedBy(null);
         audit.log("Action reopened", id, "action", id, null);
         return a;
     }
@@ -214,14 +306,978 @@ public class ActionService {
 
     public Map<String, Object> view(ActionItem a) {
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("id", a.getId()); m.put("itemKey", a.getItemKey()); m.put("bu", a.getBuCode()); m.put("buCode", a.getBuCode()); m.put("plant", a.getPlant());
-        m.put("code", a.getCode()); m.put("name", a.getName()); m.put("batch", a.getBatch()); m.put("matType", a.getMatType());
-        m.put("valueAtRaise", a.getValueAtRaise()); m.put("exception", a.getException()); m.put("actionType", a.getActionType());
-        m.put("plan", a.getPlan()); m.put("priority", a.getPriority()); m.put("functionName", a.getFunctionName()); m.put("person", a.getPerson());
-        m.put("createdDate", a.getCreatedDate()); m.put("targetDate", a.getTargetDate()); m.put("stage", a.getStage()); m.put("remarks", a.getRemarks());
-        m.put("closedDate", a.getClosedDate()); m.put("closure", a.getClosure()); m.put("closedBy", a.getClosedBy());
-        m.put("daysLeft", daysLeft(a)); m.put("overdue", overdue(a)); m.put("escalation", escalation(a));
+        m.put("id", a.getId()); m.put("actionId", a.getId()); m.put("inventoryId", a.getInventoryId());
+        m.put("itemKey", a.getItemKey()); m.put("bu", a.getBuCode()); m.put("buCode", a.getBuCode()); m.put("plant", a.getPlant());
+        m.put("code", a.getCode()); m.put("materialCode", a.getCode()); m.put("name", a.getName()); m.put("material", a.getName());
+        m.put("batch", a.getBatch());
+        m.put("materialBatch", (a.getName() != null ? a.getName() : "") + (a.getBatch() != null && !a.getBatch().isBlank() ? " / " + a.getBatch() : ""));
+        m.put("matType", a.getMatType()); m.put("category", a.getMatType());
+        m.put("department", a.getDepartment()); m.put("stockStatus", a.getStockStatus());
+        m.put("valueAtRaise", a.getValueAtRaise()); m.put("value", a.getValueAtRaise());
+        m.put("exception", a.getException()); m.put("exceptionReasons", a.getException());
+        m.put("actionType", a.getActionType());
+        m.put("action", a.getActionPlan()); m.put("plan", a.getActionPlan()); m.put("actionPlan", a.getActionPlan());
+        m.put("priority", a.getPriority()); m.put("riskScore", a.getRiskScore() != null ? a.getRiskScore() : 0);
+        m.put("functionName", a.getFunctionName()); m.put("function", a.getFunctionName());
+        m.put("person", a.getPerson()); m.put("owner", a.getPerson()); m.put("ownerId", a.getOwnerId()); m.put("personId", a.getPersonId());
+        m.put("createdDate", a.getCreatedDate()); m.put("createdAt", a.getCreatedAt() != null ? a.getCreatedAt() : a.getUpdatedAt());
+        m.put("targetDate", a.getTargetDate()); m.put("stage", a.getStage());
+        String stat = a.getStatus() != null && !a.getStatus().isBlank() ? a.getStatus() : ("Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "OPEN");
+        m.put("status", stat);
+        m.put("remarks", a.getRemarks());
+        m.put("closedDate", a.getClosedDate()); m.put("closedAt", a.getClosedAt());
+        m.put("closure", a.getClosure()); m.put("closureRemarks", a.getClosureRemarks());
+        m.put("closedBy", a.getClosedBy());
+        m.put("assignedAt", a.getAssignedAt()); m.put("assignedBy", a.getAssignedBy());
+        m.put("escalationStatus", a.getEscalationStatus());
+        m.put("daysLeft", daysLeft(a)); m.put("overdue", overdue(a));
+        int daysOd = (a.getTargetDate() != null && a.getTargetDate().isBefore(LocalDate.now()))
+                ? (int) ChronoUnit.DAYS.between(a.getTargetDate(), LocalDate.now())
+                : 0;
+        m.put("daysOverdue", daysOd);
+        m.put("escalation", a.isEscalated() || (daysLeft(a) != null && daysLeft(a) < 0));
+        m.put("escalationLevel", escalation(a));
         m.put("canUpdate", canAct(a, "update")); m.put("canClose", canAct(a, "close"));
         return m;
+    }
+
+    public ActionDto toDto(ActionItem a) {
+        boolean od = overdue(a);
+        Integer dl = daysLeft(a);
+        int daysOd = (a.getTargetDate() != null && a.getTargetDate().isBefore(LocalDate.now()))
+                ? (int) ChronoUnit.DAYS.between(a.getTargetDate(), LocalDate.now())
+                : 0;
+        String esc = escalation(a);
+        String stat = a.getStatus();
+        if (stat == null || stat.isBlank()) {
+            stat = "Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "OPEN";
+        }
+        String matBatch = (a.getName() != null ? a.getName() : "") + (a.getBatch() != null && !a.getBatch().isBlank() ? " / " + a.getBatch() : "");
+        String fn = a.getFunction() != null ? a.getFunction() : (a.getFunctionName() != null ? a.getFunctionName() : "");
+        String plan = a.getActionPlan() != null ? a.getActionPlan() : (a.getPlan() != null ? a.getPlan() : "");
+        String closureRemarks = a.getClosureRemarks() != null ? a.getClosureRemarks() : (a.getRemarks() != null ? a.getRemarks() : "");
+        Boolean isEsc = a.isEscalated() || (dl != null && dl < 0);
+
+        return new ActionDto(
+                a.getId(),
+                a.getId(),
+                a.getInventoryId(),
+                a.getItemKey(),
+                a.getName(),
+                a.getName(),
+                a.getCode(),
+                a.getCode(),
+                a.getMatType(),
+                a.getMatType(),
+                a.getPlant(),
+                a.getBuCode(),
+                a.getBuCode(),
+                a.getDepartment(),
+                a.getDepartment(),
+                a.getStockStatus(),
+                a.getBatch(),
+                matBatch,
+                a.getValueAtRaise(),
+                a.getValueAtRaise(),
+                a.getPriority(),
+                a.getRiskScore() != null ? a.getRiskScore() : 0,
+                a.getException(),
+                a.getException(),
+                a.getPerson(),
+                a.getPerson(),
+                a.getPersonId(),
+                a.getOwnerId() != null ? a.getOwnerId() : a.getPerson(),
+                fn,
+                fn,
+                a.getActionType(),
+                plan,
+                plan,
+                plan,
+                a.getRemarks(),
+                a.getStage(),
+                stat,
+                a.getCreatedDate(),
+                a.getCreatedAt() != null ? a.getCreatedAt() : a.getUpdatedAt(),
+                a.getTargetDate(),
+                dl,
+                od,
+                daysOd,
+                isEsc,
+                a.getEscalationStatus(),
+                esc,
+                a.getEscalatedBy(),
+                a.getEscalatedAt(),
+                a.getEscalationRemarks(),
+                a.getAssignedAt(),
+                a.getAssignedBy(),
+                a.getClosedDate(),
+                a.getClosedAt(),
+                a.getClosedBy(),
+                closureRemarks,
+                a.getClosure(),
+                a.getAgeDays(),
+                a.getShelfLifeDays(),
+                canAct(a, "update"),
+                canAct(a, "close")
+        );
+    }
+
+    // =========================================================================
+    // Enhanced Action Management Operations
+    // =========================================================================
+
+    /** Assign owner to an inventory exception or existing action item (AWAITING_OWNER → OPEN). */
+    @Transactional
+    public ActionDto assignOwner(AssignOwnerRequest r) {
+        if (r == null) throw new IllegalArgumentException("Assignment request cannot be null");
+        current.requirePerm("action.create");
+        AppUser me = current.require();
+        Long invId = r.inventoryId() != null ? r.inventoryId() : r.exceptionId();
+        ActionItem a = null;
+
+        if (invId != null) {
+            InventoryItem it = inventory.findById(invId)
+                    .orElseThrow(() -> new NotFoundException("Inventory record not found: " + invId));
+            current.requireScope(it.getPlant());
+            CalcItem x = calc.calc(it, settings.thresholds());
+
+            List<ActionItem> open = repo.findByItemKeyAndStageNot(x.itemKey(), "Closed");
+            if (!open.isEmpty()) {
+                a = open.get(0);
+            } else {
+                a = new ActionItem();
+                a.setId(String.format("ACT-%04d", repo.nextSeq()));
+                a.setCreatedBy(me.getUsername());
+                a.setCreatedAt(OffsetDateTime.now());
+            }
+            a.setInventoryId(it.getId());
+            a.setItemKey(x.itemKey());
+            a.setBuCode(x.bu());
+            a.setPlant(x.plant());
+            a.setCode(x.code());
+            a.setName(x.name());
+            a.setBatch(x.batch());
+            a.setMatType(x.matType());
+            a.setDepartment(it.getDepartment());
+            a.setStockStatus(x.statuses().isEmpty() ? "Available" : String.join(", ", x.statuses()));
+            a.setValueAtRaise(BigDecimal.valueOf(Math.round(x.value() * 100) / 100.0));
+            a.setPriority(x.prio() != null ? x.prio() : "P3");
+            a.setRiskScore(x.score());
+            a.setAgeDays(x.age());
+            a.setShelfLifeDays(x.rsl());
+            if (a.getException() == null || a.getException().isBlank()) {
+                Thresholds t = settings.thresholds();
+                a.setException(x.realFlags().stream().map(f -> CalcService.flagLabel(f, t)).collect(Collectors.joining(", ")));
+            }
+        } else if (r.actionId() != null && !r.actionId().isBlank()) {
+            a = load(r.actionId());
+        } else {
+            throw new IllegalArgumentException("Either inventoryId/exceptionId or actionId must be provided");
+        }
+
+        String ownerName = r.owner() != null && !r.owner().isBlank() ? r.owner().trim()
+                : r.person() != null && !r.person().isBlank() ? r.person().trim()
+                : r.ownerId() != null && !r.ownerId().isBlank() ? r.ownerId().trim()
+                : null;
+        if (ownerName != null) {
+            a.setPerson(ownerName);
+            a.setOwnerId(r.ownerId() != null && !r.ownerId().isBlank() ? r.ownerId().trim() : ownerName);
+        }
+        if (r.targetDate() != null) {
+            a.setTargetDate(r.targetDate());
+        }
+        String planText = r.action() != null && !r.action().isBlank() ? r.action().trim()
+                : r.plan() != null && !r.plan().isBlank() ? r.plan().trim()
+                : r.recommendation() != null && !r.recommendation().isBlank() ? r.recommendation().trim()
+                : a.getPlan();
+        if (planText != null && !planText.isBlank()) {
+            a.setPlan(planText);
+        } else if (a.getPlan() == null || a.getPlan().isBlank()) {
+            a.setPlan("Action assigned for resolution");
+        }
+
+        if (r.actionType() != null && !r.actionType().isBlank()) {
+            a.setActionType(r.actionType().trim());
+        } else if (a.getActionType() == null || a.getActionType().isBlank()) {
+            a.setActionType("Other approved corrective action");
+        }
+
+        if (r.functionName() != null && !r.functionName().isBlank()) {
+            a.setFunctionName(r.functionName().trim());
+        } else if (a.getFunctionName() == null || a.getFunctionName().isBlank()) {
+            a.setFunctionName("Stores");
+        }
+
+        if (r.remarks() != null) {
+            a.setRemarks(r.remarks());
+        }
+
+        // Status moves from AWAITING_OWNER -> OPEN
+        a.setStatus("OPEN");
+        a.setStage("Owned");
+        a.setAssignedAt(OffsetDateTime.now());
+        a.setAssignedBy(me.getUsername());
+
+        repo.save(a);
+        audit.log("Action assigned", a.getId() + " · " + a.getName() + " assigned to " + a.getPerson(), "action", a.getId(), null);
+        return toDto(a);
+    }
+
+    /** Update action (owner, target date, action plan, remarks). */
+    @Transactional
+    public ActionDto updateAction(String id, ActionUpdateRequest r) {
+        ActionItem a = load(id);
+        if (!canAct(a, "update")) throw new AccessDeniedException("You can update only actions owned by your function");
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
+            throw new IllegalStateException("Closed actions cannot be edited — reopen first");
+        }
+
+        if (r != null) {
+            if (r.owner() != null && !r.owner().isBlank()) {
+                a.setPerson(r.owner().trim());
+                a.setOwnerId(r.ownerId() != null && !r.ownerId().isBlank() ? r.ownerId().trim() : r.owner().trim());
+            } else if (r.person() != null && !r.person().isBlank()) {
+                a.setPerson(r.person().trim());
+                a.setOwnerId(r.ownerId() != null && !r.ownerId().isBlank() ? r.ownerId().trim() : r.person().trim());
+            }
+
+            if (r.targetDate() != null) {
+                a.setTargetDate(r.targetDate());
+            }
+
+            if (r.action() != null && !r.action().isBlank()) {
+                String action = r.action().trim();
+                a.setActionPlan(action);
+                a.setPlan(action);
+            } else if (r.plan() != null && !r.plan().isBlank()) {
+                String plan = r.plan().trim();
+                a.setActionPlan(plan);
+                a.setPlan(plan);
+            }
+
+            if (r.remarks() != null) {
+                a.setRemarks(r.remarks());
+            }
+
+            if (r.functionName() != null && !r.functionName().isBlank()) {
+                a.setFunctionName(r.functionName().trim());
+            }
+
+            if (r.actionType() != null && !r.actionType().isBlank()) {
+                a.setActionType(r.actionType().trim());
+            }
+
+            if (r.priority() != null && !r.priority().isBlank()) {
+                a.setPriority(r.priority().trim());
+            }
+        }
+
+        repo.save(a);
+        audit.log("Action updated", a.getId() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", id, null);
+        return toDto(a);
+    }
+
+    /** Complete action (closure remarks, closed by, closed timestamp, status = CLOSED). */
+    @Transactional
+    public ActionDto completeAction(String id, ActionCompleteRequest r) {
+        return closeAction(id, r);
+    }
+
+    /** Close action setting stage = CLOSED, status = CLOSED, closedDate, closedBy, closureRemarks. */
+    @Transactional
+    public ActionDto closeAction(String id, ActionCompleteRequest r) {
+        ActionItem a = load(id);
+        if (!canAct(a, "close")) throw new AccessDeniedException("You can close only actions owned by your function");
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
+            throw new IllegalStateException("Action is already closed");
+        }
+
+        a.setStage("Closed");
+        a.setStatus("CLOSED");
+        a.setClosedDate(r != null && r.closedDate() != null ? r.closedDate() : LocalDate.now());
+        a.setClosedAt(OffsetDateTime.now());
+
+        String closer = (r != null && r.closedBy() != null && !r.closedBy().isBlank())
+                ? r.closedBy().trim()
+                : (current.username().isPresent() ? current.require().getName() : "System");
+        a.setClosedBy(closer);
+        a.setUpdatedBy(closer);
+
+        String remarks = r != null ? (r.closureRemarks() != null ? r.closureRemarks() : r.closure()) : "Action completed";
+        String outcome = (r != null && r.outcome() != null && !r.outcome().isBlank()) ? r.outcome().trim() : "Completed";
+        String fullClosure = (outcome != null && !outcome.isBlank() ? outcome + " — " : "") + (remarks != null ? remarks.trim() : "");
+        a.setClosureRemarks(remarks != null ? remarks.trim() : outcome);
+        a.setClosure(fullClosure);
+
+        repo.save(a);
+        audit.log("Action closed", id + " · " + outcome, "action", id, null);
+        return toDto(a);
+    }
+
+    /** Create a new action with validations and lifecycle transitions. */
+    @Transactional
+    public ActionDto createAction(NewActionRequest r) {
+        if (r == null) throw new IllegalArgumentException("Action request cannot be null");
+        current.requirePerm("action.create");
+        AppUser me = current.require();
+
+        // 1. Validate required fields
+        if (r.inventoryId() == null) {
+            throw new IllegalArgumentException("Inventory item ID is required");
+        }
+        String planText = r.actionPlan() != null && !r.actionPlan().isBlank() ? r.actionPlan().trim()
+                : r.plan() != null && !r.plan().isBlank() ? r.plan().trim() : null;
+        if (planText == null || planText.isBlank()) {
+            throw new IllegalArgumentException("Action plan is required");
+        }
+        String fn = r.function() != null && !r.function().isBlank() ? r.function().trim()
+                : r.functionName() != null && !r.functionName().isBlank() ? r.functionName().trim() : null;
+        if (fn == null || fn.isBlank()) {
+            throw new IllegalArgumentException("Responsible function is required");
+        }
+        if (r.targetDate() == null) {
+            throw new IllegalArgumentException("Target date is required");
+        }
+
+        // 2. Validate inventory item exists
+        InventoryItem it = inventory.findById(r.inventoryId())
+                .orElseThrow(() -> new NotFoundException("Inventory record not found: " + r.inventoryId()));
+        current.requireScope(it.getPlant());
+        CalcItem x = calc.calc(it, settings.thresholds());
+
+        if (!repo.findByItemKeyAndStageNot(x.itemKey(), "Closed").isEmpty()) {
+            throw new IllegalStateException("This batch already has an open action");
+        }
+
+        // 3. Validate function if functionRepo is available
+        if (functionRepo != null) {
+            final String functionForLookup = fn;
+            boolean funcExists = functionRepo.findById(functionForLookup).isPresent()
+                    || functionRepo.findAll().stream().anyMatch(f -> f.getName().equalsIgnoreCase(functionForLookup));
+            if (!funcExists && functionRepo.count() > 0) {
+                throw new IllegalArgumentException("Responsible function '" + functionForLookup + "' does not exist");
+            }
+        }
+
+        // 4. Validate person if personId is provided
+        String personName = r.person() != null && !r.person().isBlank() ? r.person().trim() : null;
+        if (r.personId() != null) {
+            if (personRepo != null) {
+                ResponsiblePerson rp = personRepo.findById(r.personId())
+                        .orElseThrow(() -> new NotFoundException("Responsible person not found with ID: " + r.personId()));
+                personName = rp.getName();
+                if (fn == null && rp.getFunctionName() != null) {
+                    fn = rp.getFunctionName();
+                }
+            }
+        }
+
+        // 5. Construct action item
+        ActionItem a = new ActionItem();
+        a.setId(String.format("ACT-%04d", repo.nextSeq()));
+        a.setCreatedBy(me.getUsername());
+        a.setCreatedAt(OffsetDateTime.now());
+        a.setInventoryId(it.getId());
+        a.setItemKey(x.itemKey());
+        a.setBuCode(x.bu());
+        a.setPlant(x.plant());
+        a.setCode(x.code());
+        a.setName(x.name());
+        a.setBatch(x.batch());
+        a.setMatType(x.matType());
+        a.setDepartment(it.getDepartment());
+        a.setStockStatus(x.statuses().isEmpty() ? "Available" : String.join(", ", x.statuses()));
+        a.setValueAtRaise(BigDecimal.valueOf(Math.round(x.value() * 100) / 100.0));
+
+        // Priority calculation
+        String prio = r.priority() != null && !r.priority().isBlank() ? r.priority().trim() : x.prio();
+        a.setPriority(prio != null ? prio : "P3");
+        a.setRiskScore(x.score());
+        a.setAgeDays(x.age());
+        a.setShelfLifeDays(x.rsl());
+
+        // Exception
+        if (r.exception() != null && !r.exception().isBlank()) {
+            a.setException(r.exception().trim());
+        } else {
+            Thresholds t = settings.thresholds();
+            a.setException(x.realFlags().stream().map(f -> CalcService.flagLabel(f, t)).collect(Collectors.joining(", ")));
+        }
+
+        // Action details
+        a.setActionType(r.actionType() != null && !r.actionType().isBlank() ? r.actionType().trim() : "Other approved corrective action");
+        a.setActionPlan(planText);
+        a.setPlan(planText);
+        a.setFunctionName(fn);
+        a.setFunction(fn);
+        a.setPersonId(r.personId());
+        a.setPerson(personName);
+        a.setOwnerId(personName);
+        a.setTargetDate(r.targetDate());
+        a.setRemarks(r.remarks());
+
+        // Stage lifecycle: PRIORITIZED -> OWNED -> IN_ACTION -> CLOSED
+        if (personName != null && a.getTargetDate() != null) {
+            a.setStage("OWNED");
+            a.setStatus("OPEN");
+            a.setAssignedAt(OffsetDateTime.now());
+            a.setAssignedBy(me.getUsername());
+        } else {
+            a.setStage("PRIORITIZED");
+            a.setStatus("AWAITING_OWNER");
+        }
+
+        // Escalation handling
+        if (Boolean.TRUE.equals(r.escalation())) {
+            a.setEscalation(true);
+            a.setEscalationStatus(r.escalationLevel() != null ? r.escalationLevel() : "ESCALATED");
+            a.setEscalationLevel(r.escalationLevel());
+            a.setEscalatedBy(me.getUsername());
+            a.setEscalatedAt(OffsetDateTime.now());
+        }
+
+        repo.save(a);
+        audit.log("Action created", a.getId() + " · " + a.getName() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", a.getId(), null);
+        return toDto(a);
+    }
+
+    /** Escalate action (escalation status, escalated by, escalated timestamp, remarks). */
+    @Transactional
+    public ActionDto escalateAction(String id, ActionEscalateRequest r) {
+        ActionItem a = load(id);
+        if (!canAct(a, "update")) throw new AccessDeniedException("You don't have permission to escalate this action");
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
+            throw new IllegalStateException("Cannot escalate a closed action");
+        }
+
+        String esc = (r != null && r.escalationStatus() != null && !r.escalationStatus().isBlank())
+                ? r.escalationStatus().trim()
+                : (r != null && r.escalationLevel() != null && !r.escalationLevel().isBlank())
+                ? r.escalationLevel().trim()
+                : "ESCALATED";
+
+        a.setEscalationStatus(esc);
+        a.setEscalatedBy(current.username().orElse("System"));
+        a.setEscalatedAt(OffsetDateTime.now());
+        if (r != null) {
+            String rem = r.escalationRemarks() != null ? r.escalationRemarks() : r.remarks();
+            if (rem != null && !rem.isBlank()) {
+                a.setEscalationRemarks(rem.trim());
+            }
+        }
+
+        repo.save(a);
+        audit.log("Action escalated", id + " · " + esc, "action", id, null);
+        return toDto(a);
+    }
+
+    /** Retrieve assigned/open actions with database-side filtering, pagination and sorting. */
+    @Transactional(readOnly = true)
+    public ActionPageDto findOpenActions(ActionFilterRequest req) {
+        ActionFilterRequest safeReq = req != null ? req : new ActionFilterRequest(
+                null, null, null, null, null, null, null, "OPEN", null, null, null, null, null, null, 0, 25, "targetDate", "asc"
+        );
+        return pagedActions(safeReq, "OPEN", null);
+    }
+
+    /** Retrieve closed actions with database-side filtering, pagination and sorting. */
+    @Transactional(readOnly = true)
+    public ActionPageDto findClosedActions(ActionFilterRequest req) {
+        ActionFilterRequest safeReq = req != null ? req : new ActionFilterRequest(
+                null, null, null, null, null, null, null, "CLOSED", "CLOSED", null, null, null, null, null, 0, 25, "closedDate", "desc"
+        );
+        return pagedActions(safeReq, "CLOSED", "CLOSED");
+    }
+
+    /** Retrieve register actions with database-side filtering, pagination and sorting. */
+    @Transactional(readOnly = true)
+    public ActionPageDto findRegisterActions(ActionFilterRequest req) {
+        return pagedActions(req, req != null ? req.status() : null, req != null ? req.stage() : null);
+    }
+
+    /** Retrieve all actions (or filtered by status) with pagination and sorting. */
+    @Transactional(readOnly = true)
+    public ActionPageDto findAllActions(ActionFilterRequest req) {
+        return pagedActions(req, req != null ? req.status() : null, req != null ? req.stage() : null);
+    }
+
+    private ActionPageDto pagedActions(ActionFilterRequest req, String forceStatus, String forceStage) {
+        Set<String> allowed = current.allowedPlants();
+        Set<String> inactive = current.inactivePlants();
+
+        int p = req != null && req.page() != null && req.page() >= 0 ? req.page() : 0;
+        int s = req != null && req.size() != null && req.size() > 0 ? Math.min(500, req.size()) : 25;
+        Sort sort = resolveSort(req != null ? req.sortBy() : null, req != null ? req.sortDirection() : null);
+        Pageable pageable = PageRequest.of(p, s, sort);
+
+        String effStatus = (forceStatus != null && !forceStatus.isBlank()) ? forceStatus : (req != null ? req.status() : null);
+        String effStage = (forceStage != null && !forceStage.isBlank()) ? forceStage : (req != null ? req.stage() : null);
+
+        Specification<ActionItem> spec = ActionSpecification.filter(
+                allowed,
+                inactive,
+                req != null ? req.bu() : null,
+                req != null ? req.plant() : null,
+                req != null ? req.department() : null,
+                req != null ? req.category() : null,
+                req != null ? req.stockStatus() : null,
+                req != null ? req.priority() : null,
+                req != null ? req.owner() : null,
+                effStatus,
+                effStage,
+                req != null ? req.function() : null,
+                req != null ? req.due() : null,
+                req != null ? req.personId() : null,
+                req != null ? req.escalationStatus() : null,
+                req != null ? req.overdue() : null,
+                req != null ? req.q() : null,
+                req != null ? req.materialCode() : null,
+                req != null ? req.batch() : null,
+                req != null ? req.material() : null
+        );
+
+        Page<ActionItem> page = repo.findAll(spec, pageable);
+        List<ActionDto> content = page.getContent().stream().map(this::toDto).toList();
+
+        Specification<ActionItem> openSpec = ActionSpecification.filter(
+                allowed, inactive, req != null ? req.bu() : null, req != null ? req.plant() : null,
+                req != null ? req.department() : null, req != null ? req.category() : null, req != null ? req.stockStatus() : null,
+                req != null ? req.priority() : null, req != null ? req.owner() : null, "OPEN", null,
+                req != null ? req.function() : null, null, req != null ? req.personId() : null, null, null,
+                req != null ? req.q() : null, req != null ? req.materialCode() : null, req != null ? req.batch() : null, req != null ? req.material() : null
+        );
+        Specification<ActionItem> overdueSpec = ActionSpecification.filter(
+                allowed, inactive, req != null ? req.bu() : null, req != null ? req.plant() : null,
+                req != null ? req.department() : null, req != null ? req.category() : null, req != null ? req.stockStatus() : null,
+                req != null ? req.priority() : null, req != null ? req.owner() : null, "OPEN", null,
+                req != null ? req.function() : null, "OVERDUE", req != null ? req.personId() : null, null, true,
+                req != null ? req.q() : null, req != null ? req.materialCode() : null, req != null ? req.batch() : null, req != null ? req.material() : null
+        );
+        Specification<ActionItem> closedSpec = ActionSpecification.filter(
+                allowed, inactive, req != null ? req.bu() : null, req != null ? req.plant() : null,
+                req != null ? req.department() : null, req != null ? req.category() : null, req != null ? req.stockStatus() : null,
+                req != null ? req.priority() : null, req != null ? req.owner() : null, "CLOSED", "CLOSED",
+                req != null ? req.function() : null, null, req != null ? req.personId() : null, null, null,
+                req != null ? req.q() : null, req != null ? req.materialCode() : null, req != null ? req.batch() : null, req != null ? req.material() : null
+        );
+
+        long openCount = repo.count(openSpec);
+        long overdueCount = repo.count(overdueSpec);
+        long closedCount = repo.count(closedSpec);
+
+        return new ActionPageDto(content, p, s, page.getTotalElements(), page.getTotalPages(), openCount, overdueCount, closedCount);
+    }
+
+    /** Dynamic Action Pipeline counts respecting active filters. */
+    @Transactional(readOnly = true)
+    public ActionPipelineResponseDto pipelineCounts(ActionFilterRequest req) {
+        Set<String> allowed = current.allowedPlants();
+        Set<String> inactive = current.inactivePlants();
+
+        String bu = req != null ? req.bu() : null;
+        String plant = req != null ? req.plant() : null;
+        String dept = req != null ? req.department() : null;
+        String cat = req != null ? req.category() : null;
+        String stockStatus = req != null ? req.stockStatus() : null;
+        String prio = req != null ? req.priority() : null;
+        String owner = req != null ? req.owner() : null;
+        String fn = req != null ? req.function() : null;
+        Long personId = req != null ? req.personId() : null;
+        String q = req != null ? req.q() : null;
+        String materialCode = req != null ? req.materialCode() : null;
+        String batch = req != null ? req.batch() : null;
+        String material = req != null ? req.material() : null;
+
+        Specification<ActionItem> baseSpec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, dept, cat, stockStatus,
+                prio, owner, null, null, fn, null, personId, null, null,
+                q, materialCode, batch, material
+        );
+
+        List<ActionItem> allMatches = repo.findAll(baseSpec);
+
+        LocalDate today = LocalDate.now();
+        LocalDate due7End = today.plusDays(7);
+        LocalDate firstOfMonth = today.withDayOfMonth(1);
+
+        long prioritized = 0;
+        long owned = 0;
+        long inAction = 0;
+        long closed = 0;
+        long open = 0;
+        long dueWithin7Days = 0;
+        long overdue = 0;
+        long closedMtd = 0;
+
+        for (ActionItem a : allMatches) {
+            String stg = a.getStage() != null ? a.getStage().trim().toUpperCase() : "";
+            String stat = a.getStatus() != null ? a.getStatus().trim().toUpperCase() : "";
+            boolean isClosed = "CLOSED".equals(stg) || "CLOSED".equals(stat);
+
+            if (isClosed) {
+                closed++;
+                LocalDate cd = a.getClosedDate();
+                if (cd != null && !cd.isBefore(firstOfMonth) && !cd.isAfter(today)) {
+                    closedMtd++;
+                }
+            } else {
+                open++;
+                if ("PRIORITIZED".equals(stg) || "AWAITING_OWNER".equals(stg) || "AWAITING_OWNER".equals(stat)) {
+                    prioritized++;
+                } else if ("OWNED".equals(stg)) {
+                    owned++;
+                } else if ("IN_ACTION".equals(stg) || "IN ACTION".equals(stg)) {
+                    inAction++;
+                } else {
+                    if (a.getPerson() == null && a.getPersonId() == null) {
+                        prioritized++;
+                    } else {
+                        owned++;
+                    }
+                }
+
+                LocalDate td = a.getTargetDate();
+                if (td != null) {
+                    if (td.isBefore(today)) {
+                        overdue++;
+                    } else if (!td.isAfter(due7End)) {
+                        dueWithin7Days++;
+                    }
+                }
+            }
+        }
+
+        return new ActionPipelineResponseDto(
+                prioritized,
+                owned,
+                inAction,
+                closed,
+                open,
+                dueWithin7Days,
+                overdue,
+                closedMtd,
+                closedMtd
+        );
+    }
+
+    /** Group action records by responsible function. Returns [] if no matching records. */
+    @Transactional(readOnly = true)
+    public List<OwnershipFunctionSummaryDto> ownershipByFunction(ActionFilterRequest req) {
+        Set<String> allowed = current.allowedPlants();
+        Set<String> inactive = current.inactivePlants();
+
+        String bu = req != null ? req.bu() : null;
+        String plant = req != null ? req.plant() : null;
+        String dept = req != null ? req.department() : null;
+        String cat = req != null ? req.category() : null;
+        String stockStatus = req != null ? req.stockStatus() : null;
+        String prio = req != null ? req.priority() : null;
+        String owner = req != null ? req.owner() : null;
+        String fn = req != null ? req.function() : null;
+        Long personId = req != null ? req.personId() : null;
+        String q = req != null ? req.q() : null;
+        String materialCode = req != null ? req.materialCode() : null;
+        String batch = req != null ? req.batch() : null;
+        String material = req != null ? req.material() : null;
+
+        Specification<ActionItem> spec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, dept, cat, stockStatus,
+                prio, owner, null, null, fn, null, personId, null, null,
+                q, materialCode, batch, material
+        );
+
+        List<ActionItem> matches = repo.findAll(spec);
+        if (matches.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        Map<String, long[]> fnCounts = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        LocalDate today = LocalDate.now();
+
+        for (ActionItem a : matches) {
+            String fName = a.getFunction() != null && !a.getFunction().isBlank() ? a.getFunction().trim()
+                    : a.getFunctionName() != null && !a.getFunctionName().isBlank() ? a.getFunctionName().trim() : "Stores";
+            long[] counts = fnCounts.computeIfAbsent(fName, k -> new long[4]);
+            counts[3]++; // total
+
+            String stg = a.getStage() != null ? a.getStage().trim().toUpperCase() : "";
+            String stat = a.getStatus() != null ? a.getStatus().trim().toUpperCase() : "";
+            boolean isClosed = "CLOSED".equals(stg) || "CLOSED".equals(stat);
+
+            if (isClosed) {
+                counts[2]++; // closed
+            } else {
+                counts[0]++; // open
+                if (a.getTargetDate() != null && a.getTargetDate().isBefore(today)) {
+                    counts[1]++; // overdue
+                }
+            }
+        }
+
+        List<OwnershipFunctionSummaryDto> result = new ArrayList<>();
+        for (Map.Entry<String, long[]> entry : fnCounts.entrySet()) {
+            long[] c = entry.getValue();
+            result.add(new OwnershipFunctionSummaryDto(entry.getKey(), c[0], c[1], c[2], c[3]));
+        }
+
+        result.sort((o1, o2) -> Long.compare(o2.total(), o1.total()));
+        return result;
+    }
+
+    /** Retrieve closed actions matching filter for export. */
+    @Transactional(readOnly = true)
+    public List<ActionItem> findClosedActionsForExport(ActionFilterRequest req) {
+        Set<String> allowed = current.allowedPlants();
+        Set<String> inactive = current.inactivePlants();
+
+        Sort sort = resolveSort(req != null ? req.sortBy() : "closedDate", req != null ? req.sortDirection() : "desc");
+        Specification<ActionItem> spec = ActionSpecification.filter(
+                allowed,
+                inactive,
+                req != null ? req.bu() : null,
+                req != null ? req.plant() : null,
+                req != null ? req.department() : null,
+                req != null ? req.category() : null,
+                req != null ? req.stockStatus() : null,
+                req != null ? req.priority() : null,
+                req != null ? req.owner() : null,
+                "CLOSED",
+                "CLOSED",
+                req != null ? req.function() : null,
+                req != null ? req.due() : null,
+                req != null ? req.personId() : null,
+                req != null ? req.escalationStatus() : null,
+                req != null ? req.overdue() : null,
+                req != null ? req.q() : null,
+                req != null ? req.materialCode() : null,
+                req != null ? req.batch() : null,
+                req != null ? req.material() : null
+        );
+
+        return repo.findAll(spec, sort);
+    }
+
+    /** Priority-wise exception queue (All, P1, P2, P3) awaiting owner assignment. */
+    @Transactional(readOnly = true)
+    public ActionExceptionPageDto getExceptions(
+            InventoryService.Filter f,
+            String priority,
+            int page,
+            int size,
+            String sortBy,
+            String sortDirection) {
+
+        Set<String> open = repo.findAll().stream()
+                .filter(a -> !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus()) && a.getItemKey() != null)
+                .map(ActionItem::getItemKey)
+                .collect(Collectors.toSet());
+
+        Thresholds t = settings.thresholds();
+        List<CalcItem> calculated = inv.calculated(f);
+
+        // Filter for unowned exceptions
+        List<CalcItem> unownedExceptions = calculated.stream()
+                .filter(x -> !x.realFlags().isEmpty() && !open.contains(x.itemKey()))
+                .toList();
+
+        long totalCount = unownedExceptions.size();
+        long p1Count = unownedExceptions.stream().filter(x -> "P1".equals(x.prio())).count();
+        long p2Count = unownedExceptions.stream().filter(x -> "P2".equals(x.prio())).count();
+        long p3Count = unownedExceptions.stream().filter(x -> "P3".equals(x.prio())).count();
+
+        // Priority filter
+        List<CalcItem> filtered = unownedExceptions;
+        if (priority != null && !priority.isBlank() && !"All".equalsIgnoreCase(priority)) {
+            filtered = unownedExceptions.stream().filter(x -> priority.equalsIgnoreCase(x.prio())).toList();
+        }
+
+        // Sorting
+        Comparator<CalcItem> comparator = resolveCalcItemSort(sortBy, sortDirection);
+        List<CalcItem> sorted = filtered.stream().sorted(comparator).toList();
+
+        int p = Math.max(0, page);
+        int s = size > 0 ? Math.min(500, size) : 25;
+        int fromIndex = Math.min(p * s, sorted.size());
+        int toIndex = Math.min(fromIndex + s, sorted.size());
+        List<CalcItem> pageItems = sorted.subList(fromIndex, toIndex);
+
+        List<ActionExceptionItemDto> content = pageItems.stream().map(x -> {
+            String[] sug = suggest(x);
+            List<String> reasons = x.realFlags().stream().map(fl -> CalcService.flagLabel(fl, t)).toList();
+            return new ActionExceptionItemDto(
+                    x.id(),
+                    x.id(),
+                    x.name(),
+                    x.name(),
+                    x.code(),
+                    x.code(),
+                    x.matType(),
+                    x.matType(),
+                    x.plant(),
+                    x.bu(),
+                    x.bu(),
+                    x.dept(),
+                    x.dept(),
+                    x.statuses().isEmpty() ? "Available" : String.join(", ", x.statuses()),
+                    x.batch(),
+                    x.value(),
+                    x.value(),
+                    x.prio(),
+                    x.score(),
+                    reasons,
+                    String.join(", ", reasons),
+                    x.age(),
+                    x.age(),
+                    x.rsl(),
+                    x.rsl(),
+                    "AWAITING_OWNER",
+                    defaultFn(x),
+                    sug[0],
+                    sug[1],
+                    defaultFn(x)
+            );
+        }).toList();
+
+        int totalPages = s == 0 ? 0 : (int) Math.ceil((double) filtered.size() / s);
+        return new ActionExceptionPageDto(content, p, s, filtered.size(), totalPages, totalCount, p1Count, p2Count, p3Count);
+    }
+
+    private Comparator<CalcItem> resolveCalcItemSort(String sortBy, String sortDirection) {
+        boolean asc = "asc".equalsIgnoreCase(sortDirection);
+        Comparator<CalcItem> comp = switch (sortBy == null ? "" : sortBy.trim().toLowerCase()) {
+            case "value", "inventoryvalue" -> Comparator.comparingDouble(CalcItem::value);
+            case "age", "agedays" -> Comparator.comparing(x -> x.age() == null ? 0 : x.age());
+            case "shelflife", "shelfliferemaining", "rsl" -> Comparator.comparing(x -> x.rsl() == null ? Integer.MAX_VALUE : x.rsl());
+            case "material", "name" -> Comparator.comparing(x -> x.name() == null ? "" : x.name().toLowerCase());
+            case "code", "materialcode" -> Comparator.comparing(x -> x.code() == null ? "" : x.code().toLowerCase());
+            case "plant" -> Comparator.comparing(x -> x.plant() == null ? "" : x.plant().toLowerCase());
+            case "batch" -> Comparator.comparing(x -> x.batch() == null ? "" : x.batch().toLowerCase());
+            case "category", "mattype" -> Comparator.comparing(x -> x.matType() == null ? "" : x.matType().toLowerCase());
+            case "priority", "prio" -> Comparator.comparing(x -> x.prio() == null ? "P9" : x.prio());
+            default -> Comparator.comparingInt(CalcItem::score);
+        };
+        if (!asc && (sortBy == null || "score".equalsIgnoreCase(sortBy) || "riskscore".equalsIgnoreCase(sortBy))) {
+            return comp.reversed();
+        }
+        return asc ? comp : comp.reversed();
+    }
+
+    /** Summary counts for Action Management dashboard. */
+    @Transactional(readOnly = true)
+    public ActionDashboardCountsDto getDashboardCounts(InventoryService.Filter f) {
+        Set<String> allowed = current.allowedPlants();
+        Set<String> inactive = current.inactivePlants();
+
+        String bu = (f == null || InventoryService.Filter.all(f.bu())) ? null : f.bu().trim();
+        String plant = (f == null || InventoryService.Filter.all(f.plant())) ? null : f.plant().trim();
+
+        // 1. Unowned inventory exceptions
+        List<CalcItem> calculated = inv.calculated(f);
+        Set<String> openKeys = repo.findAll().stream()
+                .filter(a -> !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus()) && a.getItemKey() != null)
+                .map(ActionItem::getItemKey)
+                .collect(Collectors.toSet());
+
+        List<CalcItem> unowned = calculated.stream()
+                .filter(x -> !x.realFlags().isEmpty() && !openKeys.contains(x.itemKey()))
+                .toList();
+
+        long p1Count = unowned.stream().filter(x -> "P1".equals(x.prio())).count();
+        long p2Count = unowned.stream().filter(x -> "P2".equals(x.prio())).count();
+        long p3Count = unowned.stream().filter(x -> "P3".equals(x.prio())).count();
+
+        // 2. Prioritized/Awaiting owner action items
+        Specification<ActionItem> awaitingSpec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, null, null, null, null, null, "AWAITING_OWNER", null, null, null, null, null, null
+        );
+        long prioritizedActions = repo.count(awaitingSpec);
+        long awaitingOwner = unowned.size() + prioritizedActions;
+
+        // 3. Open, Overdue, Escalated, Closed this month
+        Specification<ActionItem> openSpec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, null, null, null, null, null, "OPEN", null, null, null, null, null, null
+        );
+        long openActions = repo.count(openSpec);
+
+        Specification<ActionItem> overdueSpec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, null, null, null, null, null, "OPEN", null, true, null, null, null, null
+        );
+        long overdueActions = repo.count(overdueSpec);
+
+        Specification<ActionItem> escSpec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, null, null, null, null, null, "OPEN", "ESCALATED", null, null, null, null, null
+        );
+        long escalatedActions = repo.count(escSpec);
+
+        // Month-to-date closed
+        LocalDate now = LocalDate.now();
+        LocalDate firstOfMonth = now.withDayOfMonth(1);
+        LocalDate firstOfNextMonth = firstOfMonth.plusMonths(1);
+
+        Specification<ActionItem> allClosedSpec = ActionSpecification.filter(
+                allowed, inactive, bu, plant, null, null, null, null, null, "CLOSED", null, null, null, null, null, null
+        );
+        List<ActionItem> closedList = repo.findAll(allClosedSpec);
+        long closedThisMonth = closedList.stream()
+                .filter(a -> a.getClosedDate() != null && !a.getClosedDate().isBefore(firstOfMonth) && a.getClosedDate().isBefore(firstOfNextMonth))
+                .count();
+
+        long totalClosed = closedList.size();
+        long totalActions = openActions + totalClosed;
+        double closureRate = totalActions == 0 ? 0.0 : (totalClosed * 100.0) / totalActions;
+        long closureRateRounded = Math.round(closureRate);
+
+        return new ActionDashboardCountsDto(
+                awaitingOwner,
+                awaitingOwner,
+                p1Count,
+                p1Count,
+                p2Count,
+                p2Count,
+                p3Count,
+                p3Count,
+                openActions,
+                openActions,
+                overdueActions,
+                overdueActions,
+                escalatedActions,
+                escalatedActions,
+                closedThisMonth,
+                closedThisMonth,
+                totalClosed,
+                totalClosed,
+                totalActions,
+                closureRate,
+                closureRateRounded
+        );
+    }
+
+    /** Retrieve actions matching filter for export. */
+    @Transactional(readOnly = true)
+    public List<ActionItem> findActionsForExport(ActionFilterRequest req) {
+        Set<String> allowed = current.allowedPlants();
+        Set<String> inactive = current.inactivePlants();
+
+        Sort sort = resolveSort(req != null ? req.sortBy() : null, req != null ? req.sortDirection() : null);
+        Specification<ActionItem> spec = ActionSpecification.filter(
+                allowed,
+                inactive,
+                req != null ? req.bu() : null,
+                req != null ? req.plant() : null,
+                req != null ? req.department() : null,
+                req != null ? req.category() : null,
+                req != null ? req.stockStatus() : null,
+                req != null ? req.priority() : null,
+                req != null ? req.owner() : null,
+                req != null ? req.status() : null,
+                req != null ? req.escalationStatus() : null,
+                req != null ? req.overdue() : null,
+                req != null ? req.q() : null,
+                req != null ? req.materialCode() : null,
+                req != null ? req.batch() : null,
+                req != null ? req.material() : null
+        );
+
+        return repo.findAll(spec, sort);
     }
 }
