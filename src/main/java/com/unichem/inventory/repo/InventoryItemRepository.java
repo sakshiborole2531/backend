@@ -7,6 +7,7 @@ import java.util.*;
 
 public interface InventoryItemRepository extends JpaRepository<InventoryItem, Long> {
     Optional<InventoryItem> findByPlantAndCodeAndBatch(String plant, String code, String batch);
+    Optional<InventoryItem> findByPlantAndCodeAndStorageLocAndBatch(String plant, String code, String storageLoc, String batch);
     @Modifying @Query("delete from InventoryItem i where i.plant in :plants")
     int deleteByPlantIn(@Param("plants") Collection<String> plants);
 

@@ -667,6 +667,53 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.message").value("Simulated NPE during import"));
     }
 
+    // 10b. Verify full-row import: 4-part identity, transparent skips, detailed result and failed-row metadata
+    @Test
+    @DisplayName("10b. Full-row import preserves valid source rows and reports row-level failures")
+    void fullRowImportPreservesFourPartIdentityAndReportsFailures() throws Exception {
+        MaterialTypeMap excludedType = new MaterialTypeMap();
+        excludedType.setSapCode("ZNVM");
+        excludedType.setDescription("Excluded packaging material");
+        excludedType.setCategory("Exclude");
+        excludedType.setActive(true);
+        mtypeStore.put("ZNVM", excludedType);
+
+        Path file = writeSapExcelFile("Full_Row_Import.xlsx", List.of(
+                sapRow("MAT-1", "Same batch in RM01", "1710", "RM01", "ZRAW", "B1", "10", "1000", "2026-09-01", "2027-09-01"),
+                sapRow("MAT-1", "Same batch in RM02", "1710", "RM02", "ZRAW", "B1", "20", "2000", "2026-09-01", "2027-09-01"),
+                sapRow("MAT-2", "Master-excluded material", "1710", "RM01", "ZNVM", "", "5", "500", "", ""),
+                sapRow("", "Missing material code", "1710", "RM01", "ZRAW", "B99", "1", "100", "2026-09-01", "2027-09-01")
+        ));
+
+        ImportResult result = importService.runBytes(Files.readAllBytes(file), file.getFileName().toString(),
+                "AUTO", "upsert", null, true);
+
+        assertThat(result.rowsRead()).isEqualTo(4);
+        assertThat(result.processedRows()).isEqualTo(4);
+        assertThat(result.totalRows()).isEqualTo(4);
+        assertThat(result.ready()).isEqualTo(3);
+        assertThat(result.skipped()).isEqualTo(1);
+        assertThat(result.failed()).isEqualTo(1);
+        assertThat(result.duplicates()).isZero();
+        assertThat(result.success()).isFalse();
+        assertThat(result.fileName()).isEqualTo("Full_Row_Import.xlsx");
+        assertThat(result.insertedRows()).isEqualTo(3);
+        assertThat(result.importLog()).anyMatch(line -> line.contains("IMPORT START"));
+        assertThat(result.importLog()).anyMatch(line -> line.contains("IMPORT COMPLETE"));
+
+        assertThat(inventoryStore.values()).hasSize(3);
+        assertThat(inventoryStore.values()).extracting(InventoryItem::getStorageLoc).contains("RM01", "RM02");
+        assertThat(inventoryStore.values()).anyMatch(i -> "MAT-2".equals(i.getCode()) && "".equals(i.getBatch()));
+
+        assertThat(result.rows()).anyMatch(r -> r.status().equals("Error")
+                && r.rowNumber() == 5
+                && "PITHAMPUR-API".equals(r.plant())
+                && "B99".equals(r.batch())
+                && r.reason() != null && r.reason().contains("Material code missing"));
+        assertThat(result.rows()).anyMatch(r -> "MAT-2".equals(r.material())
+                && r.warnings().stream().anyMatch(w -> w.contains("Exclude")));
+    }
+
     // 11. Verify multi-level BU-wise and Unit-wise reporting endpoints (/api/reports/summary, /api/reports/generate, /api/reports/pdf)
     @Test
     @DisplayName("11. Verify /api/reports/summary, /api/reports/generate, and /api/reports/pdf multi-level aggregation and PDF stream")

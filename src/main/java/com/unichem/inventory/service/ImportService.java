@@ -2,6 +2,8 @@ package com.unichem.inventory.service;
 
 import com.unichem.inventory.domain.*;
 import com.unichem.inventory.dto.CalcItem;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 import com.unichem.inventory.dto.Dtos.ImportResult;
 import com.unichem.inventory.dto.Dtos.ImportRow;
 import com.unichem.inventory.dto.Thresholds;
@@ -43,6 +45,10 @@ import static com.unichem.inventory.domain.Constants.*;
 @Slf4j
 public class ImportService {
     public static final int IMPORT_TIMEOUT_SECONDS = 120;
+    private static final int IMPORT_CHUNK_SIZE = 1000;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     private final InventoryItemRepository repo;
     private final ActionItemRepository actions;
@@ -308,10 +314,20 @@ public class ImportService {
     record Built(InventoryItem rec, List<String> errs, List<String> warns, int src, boolean excluded) {}
 
     private List<Built> map(List<Map<String, String>> rows, boolean sap, List<String> missing, MasterLookup.Ctx ctx) {
-        return map(rows, sap, missing, current.allowedPlants(), false, ctx);
+        return map(rows, sap, missing, current.allowedPlants(), false, true, ctx);
     }
 
-    private List<Built> map(List<Map<String, String>> rows, boolean sap, List<String> missing, Set<String> allowedScope, boolean strictMasterPlant, MasterLookup.Ctx ctx) {
+    private List<Built> map(List<Map<String, String>> rows, boolean sap, List<String> missing, Set<String> allowedScope,
+                            boolean strictMasterPlant, MasterLookup.Ctx ctx) {
+        return map(rows, sap, missing, allowedScope, strictMasterPlant, true, ctx);
+    }
+
+    /**
+     * @param keepExcludedRows master-excluded material types are retained as warnings with a fallback category;
+     *                         when false they remain hard validation errors for legacy strict callers.
+     */
+    private List<Built> map(List<Map<String, String>> rows, boolean sap, List<String> missing, Set<String> allowedScope,
+                            boolean strictMasterPlant, boolean keepExcludedRows, MasterLookup.Ctx ctx) {
         Map<String, List<String>> M = sap ? SAPSTOCK : APP;
         Set<String> keys = new LinkedHashSet<>();
         if (!rows.isEmpty()) {
@@ -336,22 +352,20 @@ public class ImportService {
                 for (String k : ks) total += Parsing.num(r.get(k));
                 sums.put(f, total);
             });
-            out.add(build(raw, sums, activeCtx, i, allowedScope, strictMasterPlant));
+            out.add(build(raw, sums, activeCtx, i, allowedScope, strictMasterPlant, keepExcludedRows));
         }
         return out;
     }
 
-    /** Port of buildRec: validation, master mapping, exclusion of non-inventory SAP types. */
-    private Built build(Map<String, String> raw, Map<String, Double> sums, MasterLookup.Ctx ctx, int src, Set<String> allowedScope, boolean strictMasterPlant) {
+    /** Port of buildRec: validation, master mapping, and non-fatal master warnings. */
+    private Built build(Map<String, String> raw, Map<String, Double> sums, MasterLookup.Ctx ctx, int src,
+                        Set<String> allowedScope, boolean strictMasterPlant, boolean keepExcludedRows) {
         List<String> errs = new ArrayList<>(), warns = new ArrayList<>();
         java.util.function.Function<String, String> s = k -> Objects.requireNonNullElse(raw.get(k), "").trim();
         String pv = s.apply("plant");
         Optional<Plant> pm = ctx.plant(pv);
         if (pv.isEmpty()) errs.add("Plant missing");
-        else if (pm.isEmpty()) {
-            if (strictMasterPlant) errs.add("Plant \"" + pv + "\" not in plant master");
-            else warns.add("Plant \"" + pv + "\" not in plant master");
-        }
+        else if (pm.isEmpty()) warns.add("Plant \"" + pv + "\" not in plant master — source value retained");
         String plant = pm.map(Plant::getName).orElse(pv);
         String bu = ctx.bu(s.apply("bu"));
         if (bu.isEmpty()) bu = pm.map(Plant::getBuCode).orElse("");
@@ -360,8 +374,15 @@ public class ImportService {
         Optional<MaterialTypeMap> mt = ctx.mtype(mtv, bu);
         String cat = mt.map(MaterialTypeMap::getCategory).filter(MAT_TYPES::contains).orElse(mt.isPresent() ? "" : MasterLookup.catFromText(mtv));
         Optional<MaterialGroupMap> mg = ctx.mgroup(s.apply("matGroup"));
-        if (mt.isPresent() && "Exclude".equalsIgnoreCase(mt.get().getCategory())) { errs.add("Excluded: material type " + mtv + " is not tracked as inventory"); excluded = true; }
-        else if (mt.isEmpty() && cat.isEmpty() && mg.isPresent() && "Exclude".equalsIgnoreCase(mg.get().getCategory())) { errs.add("Excluded: material group " + mg.get().getSapCode() + " is not tracked as inventory"); excluded = true; }
+        if (mt.isPresent() && "Exclude".equalsIgnoreCase(mt.get().getCategory())) {
+            excluded = true;
+            if (keepExcludedRows) warns.add("Material type " + mtv + " is marked Exclude in master; source row retained with fallback category");
+            else errs.add("Excluded: material type " + mtv + " is not tracked as inventory");
+        } else if (mt.isEmpty() && cat.isEmpty() && mg.isPresent() && "Exclude".equalsIgnoreCase(mg.get().getCategory())) {
+            excluded = true;
+            if (keepExcludedRows) warns.add("Material group " + mg.get().getSapCode() + " is marked Exclude in master; source row retained with fallback category");
+            else errs.add("Excluded: material group " + mg.get().getSapCode() + " is not tracked as inventory");
+        }
         if (cat.isEmpty() && mg.isPresent() && mg.get().getCategory() != null && MAT_TYPES.contains(mg.get().getCategory())) cat = mg.get().getCategory();
         if (cat.isEmpty() && mg.isPresent() && mg.get().getDepartment() != null) cat = "Consumable";
 
@@ -372,15 +393,17 @@ public class ImportService {
         if (!excluded && !code.isEmpty()) {
             String resolvedCat = ctx.resolveCategory(code, effectiveBu, cat);
             if ("Exclude".equalsIgnoreCase(resolvedCat)) {
-                errs.add("Excluded: material series for " + code + " is not tracked as inventory");
                 excluded = true;
+                if (keepExcludedRows) warns.add("Material series for " + code + " is marked Exclude in master; source row retained with fallback category");
+                else errs.add("Excluded: material series for " + code + " is not tracked as inventory");
             } else if (resolvedCat != null && !resolvedCat.isBlank() && MAT_TYPES.contains(resolvedCat)) {
                 cat = resolvedCat;
             }
         }
 
         if (cat.isEmpty() || !MAT_TYPES.contains(cat)) {
-            if (!excluded) warns.add(mtv.isEmpty() ? "Category missing — set to Raw Material" : "Category \"" + mtv + "\" not mapped — set to Raw Material");
+            if (!excluded || keepExcludedRows)
+                warns.add(mtv.isEmpty() ? "Category missing — set to Raw Material" : "Category \"" + mtv + "\" not mapped — set to Raw Material");
             cat = "Raw Material";
         }
 
@@ -414,7 +437,8 @@ public class ImportService {
         if (dates.get("receiptDate") == null && dates.get("lyingSince") == null) warns.add("No GR Posting Date — inventory age cannot be calculated");
         if (dates.get("mfgDate") != null && dates.get("expiryDate") != null && dates.get("expiryDate").isBefore(dates.get("mfgDate"))) warns.add("SLED/BBD is before Date of Manufacture");
         if (dates.get("lastIssueDate") != null && dates.get("receiptDate") != null && dates.get("lastIssueDate").isBefore(dates.get("receiptDate"))) dates.put("lastIssueDate", null);
-        if (SHELF_TYPES.contains(cat) && dates.get("expiryDate") == null && !excluded) warns.add("No SLED/BBD — expiry cannot be monitored");
+        if (SHELF_TYPES.contains(cat) && dates.get("expiryDate") == null && (!excluded || keepExcludedRows))
+            warns.add("No SLED/BBD — expiry cannot be monitored");
         if (code.isEmpty()) errs.add("Material code missing");
         if (name.isEmpty()) { name = code; if (!code.isEmpty()) warns.add("Description missing — code used"); }
         if (!plant.isEmpty() && allowedScope != null && !allowedScope.contains(plant)) errs.add("Plant \"" + plant + "\" outside your data access");
@@ -429,7 +453,8 @@ public class ImportService {
         it.setName(trunc(name, 200));
         it.setBatch(trunc(s.apply("batch"), 40));
         it.setUom(s.apply("uom").isEmpty() ? null : trunc(s.apply("uom"), 10));
-        String resolvedLoc = lm.map(StorageLocation::getName).orElse(lv.isEmpty() ? null : lv);
+        // Keep a non-null identity value: V19 makes storage_loc part of the unique key.
+        String resolvedLoc = lm.map(StorageLocation::getName).orElse(lv.isEmpty() ? "" : lv);
         it.setStorageLoc(trunc(resolvedLoc, 80));
         it.setUnrestrictedQty(bd(Math.max(0, u), 3));
         it.setQualityQty(bd(Math.max(0, q), 3));
@@ -472,7 +497,14 @@ public class ImportService {
 
     @Transactional(timeout = IMPORT_TIMEOUT_SECONDS, rollbackFor = Exception.class)
     public ImportResult runBytes(byte[] fileBytes, String originalFilename, String format, String mode, LocalDate asOf, boolean commit) throws Exception {
+        long started = System.currentTimeMillis();
         String safeFileName = (originalFilename == null || originalFilename.isBlank()) ? "Inventory_Import.xlsx" : originalFilename;
+        List<String> importLog = new ArrayList<>();
+        String startLine = String.format("IMPORT START | file=%s | mode=%s | format=%s | at=%s",
+                safeFileName, mode, format, java.time.OffsetDateTime.now());
+        importLog.add(startLine);
+        log.info(startLine);
+
         List<Map<String, String>> rows = readBytes(fileBytes, safeFileName);
         if (rows.isEmpty()) throw new IllegalArgumentException("No data rows found in '" + safeFileName + "'");
         boolean sap = switch (format == null ? "AUTO" : format) {
@@ -485,19 +517,40 @@ public class ImportService {
         MasterLookup.Ctx ctx = lookup.ctx();
         List<String> missing = new ArrayList<>();
         List<Built> built = map(rows, sap, missing, ctx);
-        List<Built> ok = built.stream().filter(b -> b.errs().isEmpty()).toList();
-        // duplicates within the file: keep the last occurrence
-        Map<String, Built> uniq = new LinkedHashMap<>(Math.max(16, ok.size() * 2));
-        ok.forEach(b -> uniq.put(b.rec().itemKey(), b));
+        // Master-excluded rows are retained with a fallback category and an explicit warning so no source row disappears.
+        long retainedExcludedRows = built.stream().filter(Built::excluded).count();
+        List<Built> failedRows = built.stream().filter(b -> !b.errs().isEmpty()).toList();
+        List<Built> importableRows = built.stream().filter(b -> b.errs().isEmpty()).toList();
+        int warningRows = (int) built.stream().filter(b -> !b.warns().isEmpty()).count();
+
+        // Identity includes storage location. Blank batches are kept as "" and remain distinct per location.
+        Map<String, Built> uniq = new LinkedHashMap<>(Math.max(16, importableRows.size() * 2));
+        for (Built b : importableRows) uniq.put(b.rec().importKey(), b);
+        int duplicateRows = importableRows.size() - uniq.size();
+        int skippedRows = failedRows.size() + duplicateRows;
 
         Map<String, InventoryItem> existingIdx = new HashMap<>();
         if (!"history".equals(effectiveMode) && (!"replace".equals(effectiveMode) || !commit)) {
-            repo.findAll().forEach(i -> existingIdx.put(i.itemKey(), i));
+            repo.findAll().forEach(i -> existingIdx.put(i.importKey(), i));
         }
         int updates = "upsert".equals(effectiveMode) ? (int) uniq.keySet().stream().filter(existingIdx::containsKey).count() : 0;
         Thresholds t = settings.thresholds();
         double value = uniq.values().stream().mapToDouble(b -> calc.calc(b.rec(), t, ctx).value()).sum();
         int added = 0, updated = 0;
+        long databaseRows = repo.count();
+
+        int expectedInserted = Math.max(0, uniq.size() - updates);
+        String progressLine = String.format(
+                "IMPORT PROGRESS | file=%s | rowsRead=%d | rowsProcessed=%d | ready=%d | inserted=%d | updated=%d | failed=%d | skipped=%d | warnings=%d | retainedExcluded=%d",
+                safeFileName, rows.size(), rows.size(), uniq.size(), "upsert".equals(effectiveMode) ? expectedInserted : added,
+                "upsert".equals(effectiveMode) ? updates : updated, failedRows.size(), skippedRows, warningRows, retainedExcludedRows);
+        importLog.add(progressLine);
+        log.info(progressLine);
+        if (!failedRows.isEmpty()) {
+            failedRows.forEach(b -> log.warn("IMPORT ROW FAILED | row={} | plant={} | material={} | batch={} | reason={}",
+                    b.src(), b.rec().getPlant(), b.rec().getCode(), b.rec().getBatch(), String.join("; ", b.errs())));
+        }
+
         if (commit) {
             switch (effectiveMode) {
                 case "history" -> {
@@ -509,26 +562,31 @@ public class ImportService {
                     Set<String> allowed = current.allowedPlants();
                     if (allowed == null) repo.deleteAllInBatch(); else repo.deleteByPlantIn(allowed);
                     repo.flush();
-                    repo.saveAll(uniq.values().stream().map(Built::rec).toList());
+                    saveInChunks(uniq.values().stream().map(Built::rec).toList());
                     added = uniq.size();
                 }
                 case "add" -> {
-                    List<InventoryItem> fresh = uniq.values().stream().map(Built::rec).filter(r -> !existingIdx.containsKey(r.itemKey())).toList();
-                    repo.saveAll(fresh); added = fresh.size();
+                    List<InventoryItem> fresh = uniq.values().stream().map(Built::rec)
+                            .filter(r -> !existingIdx.containsKey(r.importKey())).toList();
+                    saveInChunks(fresh);
+                    added = fresh.size();
                 }
                 default -> {
                     List<InventoryItem> save = new ArrayList<>(uniq.size());
                     for (Built b : uniq.values()) {
-                        InventoryItem cur = existingIdx.get(b.rec().itemKey());
+                        InventoryItem cur = existingIdx.get(b.rec().importKey());
                         if (cur != null) { copy(b.rec(), cur); save.add(cur); updated++; } else { save.add(b.rec()); added++; }
                     }
-                    repo.saveAll(save);
+                    saveInChunks(save);
                 }
             }
+            databaseRows = repo.count();
             SyncLog l = new SyncLog();
             l.setSource(trunc(("history".equals(effectiveMode) ? "Historical snapshot (" : "File import (") + safeFileName + ")", 200));
             l.setRecords(uniq.size()); l.setStatus("OK");
-            l.setMessage(trunc(added + " added · " + updated + " updated · " + (built.size() - ok.size()) + " skipped", 1000));
+            l.setMessage(trunc(rows.size() + " rows read · " + added + " added · " + updated + " updated · "
+                    + retainedExcludedRows + " master-excluded rows retained · " + duplicateRows + " duplicates · "
+                    + failedRows.size() + " failed · databaseRows=" + databaseRows, 1000));
             syncLog.save(l);
             settings.update(Map.of("sync.source", l.getSource(), "sync.lastRefresh", java.time.OffsetDateTime.now().toString()), current.require().getUsername());
             if (!"history".equals(effectiveMode)) snapshots.take("auto", null, null);
@@ -537,25 +595,52 @@ public class ImportService {
                     "history".equals(effectiveMode) ? "Historical snapshot" : "File import",
                     "history".equals(effectiveMode) ? "HISTORY" : (sap ? "SAPSTOCK" : "APP"),
                     safeFileName, uniq.size(), current.username().orElse("system"));
+            String completeLine = String.format(
+                    "IMPORT COMPLETE | file=%s | total=%d | successful=%d | inserted=%d | updated=%d | failed=%d | warnings=%d | skipped=%d | retainedExcluded=%d | databaseRows=%d | durationMs=%d",
+                    safeFileName, rows.size(), uniq.size(), added, updated, failedRows.size(), warningRows,
+                    skippedRows, retainedExcludedRows, databaseRows, System.currentTimeMillis() - started);
+            importLog.add(completeLine);
+            log.info(completeLine);
         }
-        List<ImportRow> preview = built.stream().limit(300).map(b -> {
-            InventoryItem r = b.rec();
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("plant", r.getPlant()); m.put("matType", r.getMatType()); m.put("dept", r.getDepartment()); m.put("code", r.getCode());
-            m.put("name", r.getName()); m.put("batch", r.getBatch()); m.put("u", r.getUnrestrictedQty()); m.put("q", r.getQualityQty()); m.put("b", r.getBlockedQty());
-            m.put("unitCost", r.getUnitCost()); m.put("receiptDate", r.getReceiptDate()); m.put("expiryDate", r.getExpiryDate());
-            String st = !b.errs().isEmpty() ? (b.excluded() ? "Excluded" : "Error") : !b.warns().isEmpty() ? "Warning" : "OK";
-            return new ImportRow(b.src(), st, m, b.errs(), b.warns());
-        }).toList();
+
+        List<ImportRow> preview = previewRows(built);
+        int inserted = commit ? added : Math.max(0, uniq.size() - updates);
+        int reportedUpdated = commit ? updated : updates;
+        boolean success = failedRows.isEmpty() && duplicateRows == 0;
         return new ImportResult(safeFileName, sap ? "SAPSTOCK" : "APP", effectiveMode, rows.size(), uniq.size(),
-                (int) ok.stream().filter(b -> !b.warns().isEmpty()).count(), built.size() - ok.size(),
-                commit ? added : uniq.size() - updates, commit ? updated : updates, value, missing, preview, commit);
+                warningRows, skippedRows, failedRows.size(), duplicateRows, inserted, reportedUpdated, value, missing,
+                preview, commit, safeFileName, rows.size(), rows.size(), inserted, reportedUpdated,
+                skippedRows, failedRows.size(), warningRows, databaseRows, success,
+                System.currentTimeMillis() - started, List.copyOf(importLog));
+    }
+
+    /** Persist in bounded chunks; every chunk is committed by the surrounding transaction but the loop never stops early. */
+    private int saveInChunks(List<InventoryItem> items) {
+        int saved = 0;
+        List<InventoryItem> chunk = new ArrayList<>(Math.min(IMPORT_CHUNK_SIZE, Math.max(1, items.size())));
+        for (InventoryItem item : items) {
+            chunk.add(item);
+            if (chunk.size() >= IMPORT_CHUNK_SIZE) {
+                repo.saveAll(chunk);
+                repo.flush();
+                if (entityManager != null) entityManager.clear();
+                saved += chunk.size();
+                chunk = new ArrayList<>(IMPORT_CHUNK_SIZE);
+            }
+        }
+        if (!chunk.isEmpty()) {
+            repo.saveAll(chunk);
+            repo.flush();
+            if (entityManager != null) entityManager.clear();
+            saved += chunk.size();
+        }
+        return saved;
     }
 
     /**
      * Reuses the core SAP/App Excel import engine for Automatic Daily SAP Inventory Import (and manual Run-Now).
      * Validates the entire file before replacing inventory within the authorized scope (`REPLACE_IN_SCOPE`).
-     * If any non-excluded validation error occurs, throws an IllegalArgumentException before any destructive DB change.
+     * If any hard validation error occurs, throws an IllegalArgumentException before any destructive DB change.
      */
     @Transactional(timeout = IMPORT_TIMEOUT_SECONDS, rollbackFor = Exception.class)
     public ImportResult runAutomatedReplaceInScope(
@@ -564,6 +649,7 @@ public class ImportService {
             Set<String> allowedPlants,
             String executedBy,
             String sourceLabel) throws Exception {
+        long started = System.currentTimeMillis();
         List<Map<String, String>> rows = readBytes(fileBytes, fileName);
         if (rows.isEmpty()) throw new IllegalArgumentException("No data rows found in Excel file '" + fileName + "'");
 
@@ -580,8 +666,10 @@ public class ImportService {
             throw new IllegalArgumentException("Missing required SAP columns: " + String.join(", ", reqMissing));
         }
 
-        // Check non-excluded validation errors — abort before any destructive replacement if invalid rows exist
-        List<Built> failedRows = built.stream().filter(b -> !b.errs().isEmpty() && !b.excluded()).toList();
+        // Master-excluded rows are retained; only hard validation failures abort a destructive replacement.
+        long retainedExcludedRows = built.stream().filter(Built::excluded).count();
+        int warningRows = (int) built.stream().filter(b -> !b.warns().isEmpty()).count();
+        List<Built> failedRows = built.stream().filter(b -> !b.errs().isEmpty()).toList();
         if (!failedRows.isEmpty()) {
             Built firstFail = failedRows.get(0);
             String errSummary = "Row " + firstFail.src() + ": " + String.join("; ", firstFail.errs());
@@ -596,9 +684,10 @@ public class ImportService {
             throw new IllegalArgumentException("Validation failed — no valid inventory rows found to import.");
         }
 
-        // Deduplicate within the file by (plant|code|batch): keep last occurrence
+        // Deduplicate within the file by the real 4-part identity: keep last occurrence
         Map<String, Built> uniq = new LinkedHashMap<>(Math.max(16, ok.size() * 2));
-        ok.forEach(b -> uniq.put(b.rec().itemKey(), b));
+        ok.forEach(b -> uniq.put(b.rec().importKey(), b));
+        int duplicates = ok.size() - uniq.size();
 
         Thresholds t = settings.thresholds();
         double value = uniq.values().stream().mapToDouble(b -> calc.calc(b.rec(), t, ctx).value()).sum();
@@ -614,10 +703,10 @@ public class ImportService {
         repo.flush();
 
         List<InventoryItem> toSave = uniq.values().stream().map(Built::rec).toList();
-        repo.saveAll(toSave);
-        repo.flush();
+        saveInChunks(toSave);
         int added = toSave.size();
-        int skipped = built.size() - ok.size();
+        int skipped = duplicates;
+        long databaseRows = repo.count();
 
         String actor = (executedBy != null && !executedBy.isBlank()) ? executedBy : current.username().orElse("system");
         String src = trunc((sourceLabel != null && !sourceLabel.isBlank()) ? sourceLabel : "Auto SAP import (" + fileName + ")", 200);
@@ -626,7 +715,9 @@ public class ImportService {
         l.setSource(src);
         l.setRecords(uniq.size());
         l.setStatus("OK");
-        l.setMessage(trunc(added + " added · 0 updated · " + skipped + " skipped", 1000));
+        l.setMessage(trunc(rows.size() + " rows read · " + added + " added · 0 updated · "
+                + retainedExcludedRows + " master-excluded rows retained · " + duplicates + " duplicates · "
+                + failedRows.size() + " failed · databaseRows=" + databaseRows, 1000));
         syncLog.save(l);
 
         settings.update(Map.of("sync.source", src, "sync.lastRefresh", java.time.OffsetDateTime.now().toString()), actor);
@@ -634,7 +725,21 @@ public class ImportService {
         audit.log("Imported inventory", fileName + " · REPLACE_IN_SCOPE · " + added + " added", "inventory", null, actor);
         dataQuality.recordImport("Automatic SAP import", "AUTOMATIC_SAP", fileName, uniq.size(), actor);
 
-        List<ImportRow> preview = built.stream().limit(300).map(b -> {
+        List<ImportRow> preview = previewRows(built);
+
+        return new ImportResult(fileName, sap ? "SAPSTOCK" : "APP", "REPLACE_IN_SCOPE", rows.size(), uniq.size(),
+                warningRows, skipped, failedRows.size(), duplicates, added, 0, value, missing, preview, true,
+                fileName, rows.size(), rows.size(), added, 0, skipped, failedRows.size(), warningRows,
+                databaseRows, true, System.currentTimeMillis() - started, List.of());
+    }
+
+    /** Every source row is returned with row/material/batch/plant/reason so no fixed preview cap hides data. */
+    private static List<ImportRow> previewRows(List<Built> built) {
+        List<Built> report = built.stream().filter(b -> !b.errs().isEmpty())
+                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+        report.addAll(built.stream().filter(b -> b.errs().isEmpty()).toList());
+        report.sort(java.util.Comparator.comparingInt(Built::src));
+        return report.stream().map(b -> {
             InventoryItem r = b.rec();
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("plant", r.getPlant()); m.put("matType", r.getMatType()); m.put("dept", r.getDepartment()); m.put("code", r.getCode());
@@ -643,10 +748,6 @@ public class ImportService {
             String st = !b.errs().isEmpty() ? (b.excluded() ? "Excluded" : "Error") : !b.warns().isEmpty() ? "Warning" : "OK";
             return new ImportRow(b.src(), st, m, b.errs(), b.warns());
         }).toList();
-
-        return new ImportResult(fileName, sap ? "SAPSTOCK" : "APP", "REPLACE_IN_SCOPE", rows.size(), uniq.size(),
-                (int) ok.stream().filter(b -> !b.warns().isEmpty()).count(), skipped,
-                added, 0, value, missing, preview, true);
     }
 
     private static void copy(InventoryItem s, InventoryItem d) {

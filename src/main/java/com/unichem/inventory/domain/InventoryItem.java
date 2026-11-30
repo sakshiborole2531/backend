@@ -19,7 +19,7 @@ public class InventoryItem {
     @Column(nullable = false) private String name;
     @Column(nullable = false) private String batch = "";
     private String uom;
-    @Column(name = "storage_loc") private String storageLoc;
+    @Column(name = "storage_loc", nullable = false) private String storageLoc = "";
     @Column(name = "unrestricted_qty") private BigDecimal unrestrictedQty = BigDecimal.ZERO;
     @Column(name = "quality_qty") private BigDecimal qualityQty = BigDecimal.ZERO;
     @Column(name = "blocked_qty") private BigDecimal blockedQty = BigDecimal.ZERO;
@@ -36,8 +36,14 @@ public class InventoryItem {
     @Column(name = "updated_at") private OffsetDateTime updatedAt = OffsetDateTime.now();
     @Version private long version;
 
-    /** Natural key that links actions across SAP refreshes: plant|code|batch. */
+    /** Legacy action key; kept stable so existing Actions remain linked across refreshes. */
     public String itemKey() { return plant + "|" + code + "|" + (batch == null ? "" : batch); }
+
+    /** Import identity: plant|code|storage location|batch. Blank batches remain distinct per location. */
+    public String importKey() {
+        return (plant == null ? "" : plant) + "|" + (code == null ? "" : code) + "|"
+                + (storageLoc == null ? "" : storageLoc) + "|" + (batch == null ? "" : batch);
+    }
 
     @PreUpdate void touch() { updatedAt = OffsetDateTime.now(); }
 }

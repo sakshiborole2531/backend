@@ -2256,8 +2256,9 @@ public class InventoryService {
     public CalcItem create(InventoryRequest r) {
         InventoryItem it = new InventoryItem();
         apply(it, r);
-        if (repo.findByPlantAndCodeAndBatch(it.getPlant(), it.getCode(), it.getBatch()).isPresent())
-            throw new IllegalArgumentException("A record for plant " + it.getPlant() + ", material " + it.getCode() + ", batch " + it.getBatch() + " already exists");
+        if (repo.findByPlantAndCodeAndStorageLocAndBatch(it.getPlant(), it.getCode(), it.getStorageLoc(), it.getBatch()).isPresent())
+            throw new IllegalArgumentException("A record for plant " + it.getPlant() + ", material " + it.getCode()
+                    + ", storage location " + it.getStorageLoc() + ", batch " + it.getBatch() + " already exists");
         repo.save(it);
         audit.log("Record added", it.getPlant() + " · " + it.getCode() + " · " + it.getBatch(), "inventory", String.valueOf(it.getId()), null);
         dataQuality.syncInventoryItem(it.getId());
@@ -2269,12 +2270,16 @@ public class InventoryService {
         InventoryItem it = repo.findById(id).orElseThrow(() -> new NotFoundException("Inventory record " + id + " not found"));
         current.requireScope(it.getPlant());
         String oldKey = it.itemKey();
+        String oldImportKey = it.importKey();
         apply(it, r);
         String newKey = it.itemKey();
-        if (!oldKey.equals(newKey)) {
-            repo.findByPlantAndCodeAndBatch(it.getPlant(), it.getCode(), it.getBatch())
+        String newImportKey = it.importKey();
+        if (!oldImportKey.equals(newImportKey)) {
+            repo.findByPlantAndCodeAndStorageLocAndBatch(it.getPlant(), it.getCode(), it.getStorageLoc(), it.getBatch())
                     .filter(o -> !o.getId().equals(id))
-                    .ifPresent(o -> { throw new IllegalArgumentException("Another record already uses this plant + code + batch"); });
+                    .ifPresent(o -> { throw new IllegalArgumentException("Another record already uses this plant + code + storage location + batch"); });
+        }
+        if (!oldKey.equals(newKey)) {
             actions.findByItemKey(oldKey).forEach(a -> a.setItemKey(newKey));   // keep actions linked
         }
         audit.log("Record updated", it.getPlant() + " · " + it.getCode() + " · " + it.getBatch(), "inventory", String.valueOf(id), null);
@@ -2318,7 +2323,8 @@ public class InventoryService {
         it.setName(r.name().trim());
         it.setBatch(r.batch() == null ? "" : r.batch().trim());
         it.setUom(trim(r.uom()));
-        it.setStorageLoc(location.map(StorageLocation::getName).orElse(trim(r.storageLoc())));
+        String storageLoc = trim(r.storageLoc());
+        it.setStorageLoc(location.map(StorageLocation::getName).orElse(storageLoc == null ? "" : storageLoc));
         it.setUnrestrictedQty(u); it.setQualityQty(q); it.setBlockedQty(b);
         it.setUnitCost(r.unitCost());
         it.setReceiptDate(r.receiptDate()); it.setLyingSince(r.lyingSince()); it.setMfgDate(r.mfgDate());

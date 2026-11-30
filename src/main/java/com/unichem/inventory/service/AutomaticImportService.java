@@ -438,7 +438,7 @@ public class AutomaticImportService {
             history.setImportCompletedAt(completedAt);
             history.setTotalRecords(result.rowsRead());
             history.setSuccessfulRecords(result.ready());
-            history.setFailedRecords(result.skipped());
+            history.setFailedRecords(result.skipped() + result.failed());
             history.setAddedRecords(result.added());
             history.setUpdatedRecords(result.updated());
             history.setStatus("SUCCESS");
@@ -446,8 +446,8 @@ public class AutomaticImportService {
             history.setExecutionDuration(durationMs);
             history = saveHistoryNewTx(history);
 
-            String msg = String.format("Imported %d records from %s (%d read, %d skipped)",
-                    result.added(), paths.fileName(), result.rowsRead(), result.skipped());
+            String msg = String.format("Imported %d records from %s (%d read, %d excluded, %d failed)",
+                    result.added(), paths.fileName(), result.rowsRead(), result.skipped(), result.failed());
             finalizeConfigAfterRunNewTx(cfg.getId(), true, completedAt, fileSnap,
                     cfg.isEnabled() ? "WAITING_FOR_NEXT_IMPORT" : "SUCCESS", msg);
 

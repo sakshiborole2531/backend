@@ -12,6 +12,7 @@ import com.unichem.inventory.dto.Dtos.ExpiryMonitoringPageDto;
 import com.unichem.inventory.dto.Dtos.ExpiryMonitoringSummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.ImportResult;
 import com.unichem.inventory.dto.Dtos.InventoryAgingSummaryResponseDto;
+import com.unichem.inventory.dto.Dtos.InventoryPageDto;
 import com.unichem.inventory.dto.Dtos.InventoryCategorySummaryResponseDto;
 import com.unichem.inventory.dto.Dtos.InventoryRecordCountsDto;
 import com.unichem.inventory.dto.Dtos.InventoryRequest;
@@ -138,6 +139,42 @@ public class InventoryController {
     /** backward-compatible 10-arg overload used by unit tests */
     public List<CalcItem> list(String bu, String plant, String cat, String status, String dept, String loc, String q, Double minValue, LocalDate from, LocalDate to) {
         return inventory.calculated(filter(bu, plant, cat, status, dept, loc, q, minValue, from, to));
+    }
+
+    /** Server-side pagination for large inventories. Totals are computed on the backend, never from the returned page. */
+    @GetMapping("/page") @PreAuthorize("hasAuthority('view.inventory')")
+    public InventoryPageDto<CalcItem> page(@RequestParam(name = "bu", required = false) String bu,
+                                           @RequestParam(name = "businessUnitId", required = false) Long businessUnitId,
+                                           @RequestParam(name = "plant", required = false) String plant,
+                                           @RequestParam(name = "cat", required = false) String cat,
+                                           @RequestParam(name = "category", required = false) String category,
+                                           @RequestParam(name = "status", required = false) String status,
+                                           @RequestParam(name = "stockStatus", required = false) String stockStatus,
+                                           @RequestParam(name = "dept", required = false) String dept,
+                                           @RequestParam(name = "department", required = false) String department,
+                                           @RequestParam(name = "loc", required = false) String loc,
+                                           @RequestParam(name = "q", required = false) String q,
+                                           @RequestParam(name = "search", required = false) String search,
+                                           @RequestParam(name = "minValue", required = false) Double minValue,
+                                           @RequestParam(name = "from", required = false) LocalDate from,
+                                           @RequestParam(name = "to", required = false) LocalDate to,
+                                           @RequestParam(name = "lens", required = false) String lens,
+                                           @RequestParam(name = "bucket", required = false) String bucket,
+                                           @RequestParam(name = "band", required = false) String band,
+                                           @RequestParam(name = "shelfLifeBand", required = false) String shelfLifeBand,
+                                           @RequestParam(name = "page", defaultValue = "0") int page,
+                                           @RequestParam(name = "size", defaultValue = "25") int size) {
+        List<CalcItem> items = list(bu, businessUnitId, plant, cat, category, status, stockStatus, dept, department,
+                loc, q, search, minValue, from, to, lens, bucket, band, shelfLifeBand);
+        int safePage = Math.max(0, page);
+        int safeSize = Math.max(1, Math.min(size, 1000));
+        int total = items.size();
+        int fromIndex = Math.min(total, safePage * safeSize);
+        int toIndex = Math.min(total, fromIndex + safeSize);
+        long materials = items.stream().map(CalcItem::code).filter(c -> c != null && !c.isBlank()).distinct().count();
+        long batches = items.stream().map(CalcItem::itemKey).filter(k -> k != null && !k.isBlank()).distinct().count();
+        return new InventoryPageDto<>(items.subList(fromIndex, toIndex), total, safePage, safeSize,
+                (int) Math.ceil((double) total / safeSize), materials, batches);
     }
 
     @GetMapping({"/category-summary", "/summary"}) @PreAuthorize("hasAuthority('view.inventory')")
@@ -670,10 +707,10 @@ public class InventoryController {
     @PostMapping(value = "/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @PreAuthorize("hasAuthority('import.data')")
     public ResponseEntity<?> importFile(@RequestParam(value = "file", required = false) MultipartFile file,
-                                        @RequestParam(defaultValue = "AUTO") String format,
-                                        @RequestParam(defaultValue = "upsert") String mode,
-                                        @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate asOf,
-                                        @RequestParam(defaultValue = "true") boolean preview) {
+                                        @RequestParam(name = "format", defaultValue = "AUTO") String format,
+                                        @RequestParam(name = "mode", defaultValue = "upsert") String mode,
+                                        @RequestParam(name = "asOf", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate asOf,
+                                        @RequestParam(name = "preview", defaultValue = "true") boolean preview) {
         CompletableFuture<ImportResult> future = null;
         try {
             if (file == null || file.isEmpty()) {

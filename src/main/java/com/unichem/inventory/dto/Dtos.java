@@ -108,9 +108,46 @@ public final class Dtos {
                                 @NotBlank @Size(max = 1000) String plan, LocalDate targetDate, String stage, String remarks) {}
     public record CloseRequest(@NotNull LocalDate closedDate, @NotBlank String outcome, @NotBlank String closure) {}
 
-    public record ImportRow(int row, String status, Map<String, Object> record, List<String> errors, List<String> warnings) {}
+    public record ImportRow(int row, String status, Map<String, Object> record, List<String> errors, List<String> warnings,
+                            int rowNumber, String material, String batch, String plant, String reason) {
+        public ImportRow(int row, String status, Map<String, Object> record, List<String> errors, List<String> warnings) {
+            this(row, status, record, errors, warnings, row, str(record, "code"), str(record, "batch"),
+                    str(record, "plant"), errors == null || errors.isEmpty() ? null : String.join("; ", errors));
+        }
+        private static String str(Map<String, Object> m, String key) {
+            Object v = m == null ? null : m.get(key);
+            return v == null ? null : String.valueOf(v);
+        }
+    }
+
+    /**
+     * Import outcome. The original short names remain for the existing Angular screen; the suffixed
+     * fields expose the explicit contract required by import diagnostics and row-level auditing.
+     */
     public record ImportResult(String file, String format, String mode, int rowsRead, int ready, int warnings, int skipped,
-                               int added, int updated, double value, List<String> missingColumns, List<ImportRow> rows, boolean committed) {}
+                               int failed, int duplicates, int added, int updated, double value, List<String> missingColumns,
+                               List<ImportRow> rows, boolean committed,
+                               String fileName, int totalRows, int processedRows, int insertedRows, int updatedRows,
+                               int skippedRows, int failedRows, int warningRows, long databaseRows,
+                               boolean success, long durationMillis, List<String> importLog) {
+        /** Backward-compatible constructor used by callers that only need the legacy fields. */
+        public ImportResult(String file, String format, String mode, int rowsRead, int ready, int warnings, int skipped,
+                            int failed, int added, int updated, double value, List<String> missingColumns,
+                            List<ImportRow> rows, boolean committed) {
+            this(file, format, mode, rowsRead, ready, warnings, skipped, failed, 0, added, updated, value,
+                    missingColumns, rows, committed, file, rowsRead, rowsRead, added, updated, skipped,
+                    failed, warnings, -1L, failed == 0, 0L, List.of());
+        }
+    }
+
+    /** Server-side page of inventory records with backend-owned totals for the KPI cards. */
+    public record InventoryPageDto<T>(List<T> records, List<T> content, long totalElements, int page, int size, int totalPages,
+                                      long totalMaterials, long totalBatches) {
+        public InventoryPageDto(List<T> records, long totalElements, int page, int size, int totalPages,
+                                long totalMaterials, long totalBatches) {
+            this(records, records, totalElements, page, size, totalPages, totalMaterials, totalBatches);
+        }
+    }
 
     public record UserRequest(@NotBlank String name, @Pattern(regexp = "[A-Za-z0-9._-]{3,}") String username,
                               @Email String email, String phone, String empId, String designation, String department,
