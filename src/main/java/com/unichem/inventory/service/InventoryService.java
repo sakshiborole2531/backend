@@ -240,6 +240,19 @@ public class InventoryService {
         });
     }
 
+    /** Hidden inactive-plant records inside the current user's scope (cheap count query). */
+    @Transactional(readOnly = true)
+    public long hiddenRecordCount() {
+        Set<String> inactive = current.inactivePlants();
+        if (inactive.isEmpty()) return 0L;
+        Set<String> allowed = current.allowedPlants();
+        if (allowed != null) {
+            inactive = new HashSet<>(inactive);
+            inactive.retainAll(allowed);
+        }
+        return inactive.isEmpty() ? 0L : repo.countByPlantIn(inactive);
+    }
+
     /** Dynamic record counts: total active/visible records, filtered visible records, and hidden inactive-plant records. */
     @Transactional(readOnly = true)
     public InventoryRecordCountsDto recordCounts(Filter f) {

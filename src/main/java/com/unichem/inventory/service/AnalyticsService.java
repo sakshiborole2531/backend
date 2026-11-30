@@ -198,6 +198,7 @@ public class AnalyticsService {
         out.put("totals", totalsMap);
         out.put("batchCount", totalsMap.get("batchCount"));
         out.put("totalBatchCount", totalsMap.get("totalBatchCount"));
+        out.put("hiddenRecords", inventory.hiddenRecordCount());
         out.put("unrestrictedBatchCount", totalsMap.get("unrestrictedBatchCount"));
         out.put("qualityBatchCount", totalsMap.get("qualityBatchCount"));
         out.put("blockedBatchCount", totalsMap.get("blockedBatchCount"));
