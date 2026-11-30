@@ -13,6 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.stream.Stream;
 
@@ -29,6 +30,7 @@ public class InventoryService {
     private final MasterLookup lookup;
     private final AuditService audit;
     private final DataQualityService dataQuality;
+    private final CalculationCache calcCache = CalculationCache.INSTANCE;
 
     /** The 6 goods categories shown on the Inventory by Category screen (all MAT_TYPES except Consumable). */
     public static final List<String> GOODS_CATEGORIES = List.of(
@@ -85,9 +87,88 @@ public class InventoryService {
         }
     }
 
+    /** Backend-owned Visibility consumable KPIs, aggregated entirely in PostgreSQL. */
+    public record ConsumableKpis(long agingCount, double agingValue, long lyingCount, double lyingValue) {}
+
     /** Returns current system thresholds (agingDays, expiryDays, highValue, etc.). */
     public Thresholds thresholds() {
         return settings.thresholds();
+    }
+
+    /**
+     * Computes Consumable Aging and Consumables Lying from inventory rows visible to the caller.
+     * Every dashboard filter (BU, plant, category, stock status, department, location, search,
+     * minimum value and receipt-date range) is pushed into the database aggregation.
+     */
+    @Transactional(readOnly = true)
+    public ConsumableKpis consumableKpis(Filter f, Thresholds t) {
+        if (f != null && !Filter.all(f.bu())) {
+            current.requireBuScope(f.bu());
+        }
+        if (f != null && !Filter.all(f.plant())) {
+            current.requireScope(f.plant());
+        }
+
+        Set<String> visible = current.visiblePlants();
+        Set<String> inactive = current.inactivePlants();
+        boolean unrestrictedScope = current.allowedPlants() == null;
+
+        String bu = filterValue(f == null ? null : f.bu());
+        String plant = filterValue(f == null ? null : f.plant());
+        String cat = filterValue(f == null ? null : f.cat());
+        if (cat != null) {
+            String category = cat;
+            cat = SHORT.entrySet().stream()
+                    .filter(e -> e.getValue().equalsIgnoreCase(category))
+                    .map(Map.Entry::getKey)
+                    .findFirst()
+                    .orElse(category);
+        }
+        boolean catGoods = cat != null && "Goods".equalsIgnoreCase(cat);
+        String status = filterValue(f == null ? null : f.status());
+        String dept = filterValue(f == null ? null : f.dept());
+        String loc = filterValue(f == null ? null : f.loc());
+        String q = f == null || f.q() == null || f.q().isBlank() ? null : f.q().trim();
+        Double minValue = f == null ? null : f.minValue();
+        String fromDate = f == null || f.from() == null ? null : f.from().toString();
+        String toDate = f == null || f.to() == null ? null : f.to().toString();
+
+        Object[] row = repo.aggregateConsumableKpis(
+                LocalDate.now(), t.agingDays(), t.longLyingDays(), t.nonMovingDays(),
+                bu, plant, cat, catGoods, status, dept, loc, q, minValue, fromDate, toDate,
+                withPlantSentinel(visible), withPlantSentinel(inactive), unrestrictedScope);
+
+        if (row == null) {
+            return new ConsumableKpis(0L, 0D, 0L, 0D);
+        }
+        // Spring Data may return either [c1,c2,c3,c4] or [[c1,c2,c3,c4]] for a native scalar query.
+        Object[] values = row.length == 1 && row[0] instanceof Object[] nested ? nested : row;
+        if (values.length < 4) {
+            return new ConsumableKpis(0L, 0D, 0L, 0D);
+        }
+        return new ConsumableKpis(longValue(values[0]), doubleValue(values[1]), longValue(values[2]), doubleValue(values[3]));
+    }
+
+    /** Null/All/blank filters are sent to SQL as NULL so they do not narrow the aggregate. */
+    private static String filterValue(String v) {
+        return v == null || v.isBlank() || "All".equalsIgnoreCase(v.trim()) ? null : v.trim();
+    }
+
+    /** Empty IN-lists are invalid in PostgreSQL; a sentinel keeps the generated SQL valid and matches no plant. */
+    private static List<String> withPlantSentinel(Collection<String> plants) {
+        List<String> values = plants == null ? new ArrayList<>() : new ArrayList<>(plants);
+        if (values.isEmpty()) {
+            values.add("__NO_PLANT__");
+        }
+        return values;
+    }
+
+    private static long longValue(Object v) {
+        return v instanceof Number n ? n.longValue() : 0L;
+    }
+
+    private static double doubleValue(Object v) {
+        return v instanceof Number n ? n.doubleValue() : 0D;
     }
 
     /**
@@ -121,16 +202,42 @@ public class InventoryService {
         if (f != null && f.plant() != null && !Filter.all(f.plant())) {
             current.requireScope(f.plant());
         }
-        Thresholds t = settings.thresholds();
+
         Set<String> visible = current.visiblePlants();
         Set<String> inactive = current.inactivePlants();
         Set<String> allowed = current.allowedPlants();
-        MasterLookup.Ctx ctx = lookup.ctx();
-        return repo.findAll().stream()
-                .filter(i -> visible.contains(i.getPlant()) || (!inactive.contains(i.getPlant()) && allowed == null))
-                .map(i -> calc.calc(i, t, ctx))
+        List<CalcItem> base = calculatedBase();
+
+        // Security scope is always applied after the shared cache is read; cached rows are never
+        // returned directly to a caller. Filters are applied here too, so they are near-instant.
+        return base.stream()
+                .filter(x -> visible.contains(x.plant()) || (!inactive.contains(x.plant()) && allowed == null))
                 .filter(x -> f == null || f.test(x))
                 .toList();
+    }
+
+    /** Fills the shared cache ahead of the first user request. */
+    @Transactional(readOnly = true)
+    public void warmCache() {
+        calculatedBase();
+    }
+
+    private List<CalcItem> calculatedBase() {
+        Thresholds t = settings.thresholds();
+        Object[] fp = repo.inventoryFingerprint();
+        // Spring Data may wrap scalar rows once more in an Object[].
+        Object[] fingerprint = fp == null ? new Object[0]
+                : fp.length == 1 && fp[0] instanceof Object[] nested ? nested : fp;
+        CalculationCache.Key key = new CalculationCache.Key(LocalDate.now(), t,
+                fingerprint.length > 0 && fingerprint[0] instanceof Number n ? n.longValue() : 0L,
+                fingerprint.length > 1 ? (OffsetDateTime) fingerprint[1] : null);
+
+        return calcCache.get(key, () -> {
+            MasterLookup.Ctx ctx = lookup.ctx();
+            return repo.findAll().stream()
+                    .map(i -> calc.calc(i, t, ctx))
+                    .toList();
+        });
     }
 
     /** Dynamic record counts: total active/visible records, filtered visible records, and hidden inactive-plant records. */

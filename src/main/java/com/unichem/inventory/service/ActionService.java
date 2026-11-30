@@ -161,8 +161,7 @@ public class ActionService {
     /** Exceptions awaiting ownership: flagged records with no open action, ranked by risk score. */
     @Transactional(readOnly = true)
     public List<Map<String, Object>> queue(String prio) {
-        Set<String> open = repo.findAll().stream().filter(a -> !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus()) && a.getItemKey() != null)
-                .map(ActionItem::getItemKey).collect(Collectors.toSet());
+        Set<String> open = repo.findOpenItemKeys();
         return inv.calculated(null).stream()
                 .filter(x -> !x.realFlags().isEmpty() && !open.contains(x.itemKey()))
                 .filter(x -> prio == null || "All".equalsIgnoreCase(prio) || prio.equalsIgnoreCase(x.prio()))
@@ -1067,10 +1066,7 @@ public class ActionService {
             String sortBy,
             String sortDirection) {
 
-        Set<String> open = repo.findAll().stream()
-                .filter(a -> !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus()) && a.getItemKey() != null)
-                .map(ActionItem::getItemKey)
-                .collect(Collectors.toSet());
+        Set<String> open = repo.findOpenItemKeys();
 
         Thresholds t = settings.thresholds();
         List<CalcItem> calculated = inv.calculated(f);
@@ -1171,17 +1167,12 @@ public class ActionService {
         String bu = (f == null || InventoryService.Filter.all(f.bu())) ? null : f.bu().trim();
         String plant = (f == null || InventoryService.Filter.all(f.plant())) ? null : f.plant().trim();
 
-        // 1. Unowned inventory exceptions
+        // 1. Unowned inventory exceptions — computed from the shared calculated cache.
         List<CalcItem> calculated = inv.calculated(f);
-        Set<String> openKeys = repo.findAll().stream()
-                .filter(a -> !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus()) && a.getItemKey() != null)
-                .map(ActionItem::getItemKey)
-                .collect(Collectors.toSet());
-
+        Set<String> openKeys = repo.findOpenItemKeys();
         List<CalcItem> unowned = calculated.stream()
                 .filter(x -> !x.realFlags().isEmpty() && !openKeys.contains(x.itemKey()))
                 .toList();
-
         long p1Count = unowned.stream().filter(x -> "P1".equals(x.prio())).count();
         long p2Count = unowned.stream().filter(x -> "P2".equals(x.prio())).count();
         long p3Count = unowned.stream().filter(x -> "P3".equals(x.prio())).count();

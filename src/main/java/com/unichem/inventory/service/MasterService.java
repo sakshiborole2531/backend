@@ -229,6 +229,7 @@ public class MasterService {
 
     @Transactional
     public BusinessUnit saveBu(BusinessUnit b) {
+        CalculationCache.clearGlobal();
         if (b.getCode() == null || b.getCode().isBlank() || b.getName() == null || b.getName().isBlank()) throw new IllegalArgumentException("Business unit code and name are required");
         b.setCode(b.getCode().trim());
         b.setName(b.getName().trim());
@@ -270,6 +271,7 @@ public class MasterService {
 
     @Transactional
     public void deleteBu(String code) {
+        CalculationCache.clearGlobal();
         if (plants.findAll().stream().anyMatch(p -> code.equals(p.getBuCode()))) throw new IllegalStateException("Move or delete the plants of this business unit first");
         bus.deleteById(code);
         audit.log("Master deleted", "Business unit " + code);
@@ -277,6 +279,7 @@ public class MasterService {
 
     @Transactional
     public Plant savePlant(Plant in) {
+        CalculationCache.clearGlobal();
         if (in.getName() == null || in.getName().isBlank()) throw new IllegalArgumentException("Plant name is required");
         BusinessUnit buEntity = resolveBusinessUnit(in.getBusinessUnitId(), in.getBuCode());
         if (buEntity == null) throw new IllegalArgumentException("Unknown business unit " + (in.getBuCode() != null ? in.getBuCode() : in.getBusinessUnitId()));
@@ -324,6 +327,7 @@ public class MasterService {
 
     @Transactional
     public void deletePlant(Long id) {
+        CalculationCache.clearGlobal();
         Plant p = plants.findById(id).orElseThrow(() -> new NotFoundException("Plant not found"));
         plants.delete(p);
         audit.log("Master deleted", "Plant " + p.getName() + " (inventory records are kept)");
@@ -433,6 +437,7 @@ public class MasterService {
     }
 
     @Transactional public MaterialTypeMap saveMtype(MaterialTypeMap m, boolean isUpdate) {
+        CalculationCache.clearGlobal();
         if (m.getSapCode() == null || m.getSapCode().isBlank()) throw new IllegalArgumentException("Material type code is required");
         m.setSapCode(m.getSapCode().trim());
         if (!MAT_TYPES.contains(m.getCategory()) && !"Exclude".equals(m.getCategory())) throw new IllegalArgumentException("Invalid category " + m.getCategory());
@@ -541,6 +546,7 @@ public class MasterService {
 
     @Transactional
     public void deleteMtype(String identifier) {
+        CalculationCache.clearGlobal();
         if (identifier == null || identifier.isBlank()) return;
         String trimmed = identifier.trim();
         try {
@@ -569,6 +575,7 @@ public class MasterService {
 
     @Transactional
     public NumberSeriesBuMap saveNumberSeriesBu(NumberSeriesBuMap m) {
+        CalculationCache.clearGlobal();
         if (m.getSeriesPattern() == null || m.getSeriesPattern().isBlank()) {
             throw new IllegalArgumentException("Number Series is required");
         }
@@ -614,6 +621,7 @@ public class MasterService {
 
     @Transactional
     public void deleteNumberSeriesBu(Long id) {
+        CalculationCache.clearGlobal();
         if (id == null) return;
         if (numSeries.existsById(id)) {
             numSeries.deleteById(id);
@@ -639,6 +647,7 @@ public class MasterService {
     }
 
     @Transactional public MaterialGroupMap saveMgroup(MaterialGroupMap m) {
+        CalculationCache.clearGlobal();
         if (m.getSapCode() == null || m.getSapCode().isBlank()) throw new IllegalArgumentException("Material group code is required");
         m.setSapCode(m.getSapCode().trim());
         if (m.getCategory() != null && m.getCategory().isBlank()) m.setCategory(null);
@@ -673,7 +682,7 @@ public class MasterService {
         return saved;
     }
 
-    @Transactional public void deleteMgroup(String code) { mgroups.deleteById(code); audit.log("Master deleted", "Material group " + code); }
+    @Transactional public void deleteMgroup(String code) { CalculationCache.clearGlobal(); mgroups.deleteById(code); audit.log("Master deleted", "Material group " + code); }
 
     public List<ResponsibleFunction> getAllFunctions(boolean activeOnly) {
         List<ResponsibleFunction> list = activeOnly
@@ -787,6 +796,7 @@ public class MasterService {
 
     @Transactional public void setListGeneric(String kind, List<?> items) {
         if (items == null) return;
+        CalculationCache.clearGlobal();
         if ("functions".equalsIgnoreCase(kind)) {
             Map<String, Boolean> activeMap = new LinkedHashMap<>();
             List<String> names = new ArrayList<>();

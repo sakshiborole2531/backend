@@ -20,6 +20,9 @@ public interface ActionItemRepository extends JpaRepository<ActionItem, String>,
     List<ActionItem> findByInventoryIdAndStageNot(Long inventoryId, String stage);
     List<ActionItem> findByInventoryIdAndStatusNot(Long inventoryId, String status);
 
+    @Query("select distinct a.itemKey from ActionItem a where a.stage <> 'Closed' and upper(a.status) <> 'CLOSED' and a.itemKey is not null")
+    java.util.Set<String> findOpenItemKeys();
+
     @Query("""
             SELECT a.buCode,
                    SUM(CASE WHEN a.stage <> 'Closed' THEN 1 ELSE 0 END),

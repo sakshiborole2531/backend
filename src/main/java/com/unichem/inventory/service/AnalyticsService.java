@@ -109,6 +109,55 @@ public class AnalyticsService {
         return keys.size() + fallback;
     }
 
+    /**
+     * Aggregates the two Visibility cards from the same filtered CalcItem rows used by every other
+     * dashboard KPI. This avoids a second full-table database scan on every filter change while
+     * keeping the value/count pair backend-owned and filter-aware.
+     */
+    private void applyConsumableKpis(Map<String, Object> totals, List<CalcItem> filtered, Thresholds t) {
+        LocalDate asOf = LocalDate.now();
+        LocalDate agingCutoff = asOf.minusDays(t.agingDays());
+        LocalDate lyingCutoff = asOf.minusDays(t.longLyingDays());
+        long agingCount = 0;
+        long lyingCount = 0;
+        double agingValue = 0D;
+        double lyingValue = 0D;
+
+        for (CalcItem x : filtered) {
+            if (x == null || !"Consumable".equalsIgnoreCase(x.matType()) || x.lying() == null) {
+                continue;
+            }
+            boolean longLying = x.lying().isBefore(lyingCutoff);
+            if (longLying) {
+                lyingCount++;
+                lyingValue += x.value();
+            } else if (x.lying().isBefore(agingCutoff)
+                    && !(x.idle() != null && x.idle() > t.nonMovingDays())) {
+                // Non-moving and long-lying take precedence, matching the existing CalcService rule.
+                agingCount++;
+                agingValue += x.value();
+            }
+        }
+
+        totals.put("consumableAging", consumableKpi(agingCount, agingValue));
+        totals.put("consumableAgingN", agingCount);
+        totals.put("consumableAgingValue", agingValue);
+        totals.put("consumablesLying", consumableKpi(lyingCount, lyingValue));
+        totals.put("consumablesLyingN", lyingCount);
+        totals.put("consumablesLyingValue", lyingValue);
+    }
+
+    /** Explicit backend contract: value (₹ Crore), count and unit from the same aggregated rows. */
+    private static Map<String, Object> consumableKpi(long count, double valueRupees) {
+        Map<String, Object> kpi = new LinkedHashMap<>();
+        kpi.put("value", Math.round(valueRupees / 10_000_000D * 100D) / 100D);
+        kpi.put("count", count);
+        kpi.put("unit", "items");
+        kpi.put("valueRupees", valueRupees);
+        kpi.put("rawValue", valueRupees);
+        return kpi;
+    }
+
     /** FIFO / FEFO: a batch fails when a later-expiring (or later-received) batch of the same material was issued after it was received. */
     public Map<Long, String> fefo(List<CalcItem> all) {
         Map<String, List<CalcItem>> g = all.stream().collect(Collectors.groupingBy(x -> x.plant() + "|" + x.code()));
@@ -143,6 +192,7 @@ public class AnalyticsService {
                 .filter(a -> "All".equals(plant) || plant.equals(a.getPlant())).toList();
 
         Map<String, Object> totalsMap = agg(d, t);
+        applyConsumableKpis(totalsMap, d, t);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("level", level); out.put("bu", bu); out.put("plant", plant); out.put("thresholds", t);
         out.put("totals", totalsMap);
