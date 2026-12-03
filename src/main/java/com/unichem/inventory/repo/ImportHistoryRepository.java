@@ -11,5 +11,6 @@ public interface ImportHistoryRepository extends JpaRepository<ImportHistory, Lo
     Page<ImportHistory> findAllByOrderByImportStartedAtDesc(Pageable pageable);
     Page<ImportHistory> findByConfigurationIdOrderByImportStartedAtDesc(Long configurationId, Pageable pageable);
     java.util.Optional<ImportHistory> findTopByOrderByImportStartedAtDesc();
+    java.util.Optional<ImportHistory> findFirstByConfigurationIdOrderByImportStartedAtDesc(Long configurationId);
     List<ImportHistory> findTop50ByOrderByImportStartedAtDesc();
 }

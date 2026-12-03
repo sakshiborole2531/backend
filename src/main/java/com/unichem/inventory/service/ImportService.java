@@ -637,36 +637,43 @@ public class ImportService {
         return saved;
     }
 
+    private record PreparedAutomatedImport(
+            List<Map<String, String>> rows,
+            boolean sap,
+            List<Built> built,
+            Map<String, Built> uniq,
+            int duplicates,
+            int warningRows,
+            List<String> missing,
+            MasterLookup.Ctx ctx,
+            double value,
+            long retainedExcludedRows) {}
+
     /**
-     * Reuses the core SAP/App Excel import engine for Automatic Daily SAP Inventory Import (and manual Run-Now).
-     * Validates the entire file before replacing inventory within the authorized scope (`REPLACE_IN_SCOPE`).
-     * If any hard validation error occurs, throws an IllegalArgumentException before any destructive DB change.
+     * Shared parse + strict validation stage for every automated import path.
+     * Nothing is written here, so a structural/row error can never partially overwrite inventory.
      */
-    @Transactional(timeout = IMPORT_TIMEOUT_SECONDS, rollbackFor = Exception.class)
-    public ImportResult runAutomatedReplaceInScope(
-            byte[] fileBytes,
-            String fileName,
-            Set<String> allowedPlants,
-            String executedBy,
-            String sourceLabel) throws Exception {
-        long started = System.currentTimeMillis();
+    private PreparedAutomatedImport prepareAutomatedImport(
+            byte[] fileBytes, String fileName, Set<String> allowedPlants) throws Exception {
         List<Map<String, String>> rows = readBytes(fileBytes, fileName);
         if (rows.isEmpty()) throw new IllegalArgumentException("No data rows found in Excel file '" + fileName + "'");
 
-        boolean sap = rows.get(0).keySet().stream().anyMatch(k -> Parsing.norm(k).equals("unrestricted") || Parsing.norm(k).equals("material"));
+        boolean sap = rows.get(0).keySet().stream()
+                .anyMatch(k -> Parsing.norm(k).equals("unrestricted") || Parsing.norm(k).equals("material"));
         MasterLookup.Ctx ctx = lookup.ctx();
         List<String> missing = new ArrayList<>();
         List<Built> built = map(rows, sap, missing, allowedPlants, true, ctx);
 
-        // Validate required columns: Material Code and Plant must be mapped
-        if (missing.contains("code") || missing.contains("plant")) {
-            List<String> reqMissing = new ArrayList<>();
-            if (missing.contains("code")) reqMissing.add("Material / Material Code");
-            if (missing.contains("plant")) reqMissing.add("Plant");
-            throw new IllegalArgumentException("Missing required SAP columns: " + String.join(", ", reqMissing));
+        List<String> requiredMissing = new ArrayList<>();
+        if (missing.contains("code")) requiredMissing.add("Material / Material Code");
+        if (missing.contains("plant")) requiredMissing.add("Plant");
+        if (!requiredMissing.isEmpty()) {
+            throw new IllegalArgumentException("Missing required SAP columns: " + String.join(", ", requiredMissing));
+        }
+        if (missing.contains("name")) {
+            throw new IllegalArgumentException("Required column 'Material Description' is missing.");
         }
 
-        // Master-excluded rows are retained; only hard validation failures abort a destructive replacement.
         long retainedExcludedRows = built.stream().filter(Built::excluded).count();
         int warningRows = (int) built.stream().filter(b -> !b.warns().isEmpty()).count();
         List<Built> failedRows = built.stream().filter(b -> !b.errs().isEmpty()).toList();
@@ -684,15 +691,31 @@ public class ImportService {
             throw new IllegalArgumentException("Validation failed — no valid inventory rows found to import.");
         }
 
-        // Deduplicate within the file by the real 4-part identity: keep last occurrence
+        // Identity includes storage location and batch; the last occurrence wins within one file.
         Map<String, Built> uniq = new LinkedHashMap<>(Math.max(16, ok.size() * 2));
         ok.forEach(b -> uniq.put(b.rec().importKey(), b));
         int duplicates = ok.size() - uniq.size();
 
         Thresholds t = settings.thresholds();
         double value = uniq.values().stream().mapToDouble(b -> calc.calc(b.rec(), t, ctx).value()).sum();
+        return new PreparedAutomatedImport(rows, sap, built, uniq, duplicates, warningRows, missing,
+                ctx, value, retainedExcludedRows);
+    }
 
-        // Replace only records within the authorized scope
+    /**
+     * Legacy mode retained for explicit administrative use: validates the entire file first,
+     * then replaces inventory within the authorized scope.
+     */
+    @Transactional(timeout = IMPORT_TIMEOUT_SECONDS, rollbackFor = Exception.class)
+    public ImportResult runAutomatedReplaceInScope(
+            byte[] fileBytes,
+            String fileName,
+            Set<String> allowedPlants,
+            String executedBy,
+            String sourceLabel) throws Exception {
+        long started = System.currentTimeMillis();
+        PreparedAutomatedImport p = prepareAutomatedImport(fileBytes, fileName, allowedPlants);
+
         if (allowedPlants == null) {
             repo.deleteAllInBatch();
         } else if (!allowedPlants.isEmpty()) {
@@ -702,10 +725,10 @@ public class ImportService {
         }
         repo.flush();
 
-        List<InventoryItem> toSave = uniq.values().stream().map(Built::rec).toList();
+        List<InventoryItem> toSave = p.uniq().values().stream().map(Built::rec).toList();
         saveInChunks(toSave);
         int added = toSave.size();
-        int skipped = duplicates;
+        int skipped = p.duplicates();
         long databaseRows = repo.count();
 
         String actor = (executedBy != null && !executedBy.isBlank()) ? executedBy : current.username().orElse("system");
@@ -713,23 +736,79 @@ public class ImportService {
 
         SyncLog l = new SyncLog();
         l.setSource(src);
-        l.setRecords(uniq.size());
+        l.setRecords(p.uniq().size());
         l.setStatus("OK");
-        l.setMessage(trunc(rows.size() + " rows read · " + added + " added · 0 updated · "
-                + retainedExcludedRows + " master-excluded rows retained · " + duplicates + " duplicates · "
-                + failedRows.size() + " failed · databaseRows=" + databaseRows, 1000));
+        l.setMessage(trunc(p.rows().size() + " rows read · " + added + " added · 0 updated · "
+                + p.retainedExcludedRows() + " master-excluded rows retained · " + p.duplicates() + " duplicates · "
+                + "databaseRows=" + databaseRows, 1000));
         syncLog.save(l);
 
         settings.update(Map.of("sync.source", src, "sync.lastRefresh", java.time.OffsetDateTime.now().toString()), actor);
         snapshots.take("auto", null, null);
         audit.log("Imported inventory", fileName + " · REPLACE_IN_SCOPE · " + added + " added", "inventory", null, actor);
-        dataQuality.recordImport("Automatic SAP import", "AUTOMATIC_SAP", fileName, uniq.size(), actor);
+        dataQuality.recordImport("Automatic SAP import", "AUTOMATIC_SAP", fileName, p.uniq().size(), actor);
 
-        List<ImportRow> preview = previewRows(built);
+        return new ImportResult(fileName, p.sap() ? "SAPSTOCK" : "APP", "REPLACE_IN_SCOPE", p.rows().size(), p.uniq().size(),
+                p.warningRows(), skipped, 0, p.duplicates(), added, 0, p.value(), p.missing(), previewRows(p.built()), true,
+                fileName, p.rows().size(), p.rows().size(), added, 0, skipped, 0, p.warningRows(),
+                databaseRows, true, System.currentTimeMillis() - started, List.of());
+    }
 
-        return new ImportResult(fileName, sap ? "SAPSTOCK" : "APP", "REPLACE_IN_SCOPE", rows.size(), uniq.size(),
-                warningRows, skipped, failedRows.size(), duplicates, added, 0, value, missing, preview, true,
-                fileName, rows.size(), rows.size(), added, 0, skipped, failedRows.size(), warningRows,
+    /**
+     * Default automatic import mode: update existing inventory rows in place and insert genuinely new rows.
+     * Uses the same four-part identity as manual imports, so repeated daily files never create duplicates.
+     */
+    @Transactional(timeout = IMPORT_TIMEOUT_SECONDS, rollbackFor = Exception.class)
+    public ImportResult runAutomatedUpsertInScope(
+            byte[] fileBytes,
+            String fileName,
+            Set<String> allowedPlants,
+            String executedBy,
+            String sourceLabel) throws Exception {
+        long started = System.currentTimeMillis();
+        PreparedAutomatedImport p = prepareAutomatedImport(fileBytes, fileName, allowedPlants);
+
+        Map<String, InventoryItem> existingIdx = new HashMap<>();
+        repo.findAll().forEach(i -> existingIdx.putIfAbsent(i.importKey(), i));
+
+        List<InventoryItem> toSave = new ArrayList<>(p.uniq().size());
+        int added = 0, updated = 0;
+        for (Built b : p.uniq().values()) {
+            InventoryItem existing = existingIdx.get(b.rec().importKey());
+            if (existing != null) {
+                copy(b.rec(), existing);
+                toSave.add(existing);
+                updated++;
+            } else {
+                toSave.add(b.rec());
+                added++;
+            }
+        }
+        saveInChunks(toSave);
+        int skipped = p.duplicates();
+        long databaseRows = repo.count();
+
+        String actor = (executedBy != null && !executedBy.isBlank()) ? executedBy : current.username().orElse("system");
+        String src = trunc((sourceLabel != null && !sourceLabel.isBlank()) ? sourceLabel : "Auto SAP import (" + fileName + ")", 200);
+
+        SyncLog l = new SyncLog();
+        l.setSource(src);
+        l.setRecords(p.uniq().size());
+        l.setStatus("OK");
+        l.setMessage(trunc(p.rows().size() + " rows read · " + added + " inserted · " + updated + " updated · "
+                + p.retainedExcludedRows() + " master-excluded rows retained · " + p.duplicates() + " duplicates · "
+                + "databaseRows=" + databaseRows, 1000));
+        syncLog.save(l);
+
+        settings.update(Map.of("sync.source", src, "sync.lastRefresh", java.time.OffsetDateTime.now().toString()), actor);
+        snapshots.take("auto", null, null);
+        audit.log("Imported inventory", fileName + " · UPSERT · " + added + " added, " + updated + " updated",
+                "inventory", null, actor);
+        dataQuality.recordImport("Automatic SAP import", "AUTOMATIC_SAP", fileName, p.uniq().size(), actor);
+
+        return new ImportResult(fileName, p.sap() ? "SAPSTOCK" : "APP", "UPSERT", p.rows().size(), p.uniq().size(),
+                p.warningRows(), skipped, 0, p.duplicates(), added, updated, p.value(), p.missing(), previewRows(p.built()), true,
+                fileName, p.rows().size(), p.rows().size(), added, updated, skipped, 0, p.warningRows(),
                 databaseRows, true, System.currentTimeMillis() - started, List.of());
     }
 

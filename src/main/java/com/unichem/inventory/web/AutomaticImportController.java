@@ -14,7 +14,7 @@ import java.util.List;
  * REST Controller for Automatic Daily SAP Inventory Import configuration, execution, status, and history.
  */
 @RestController
-@RequestMapping("/api/automatic-import")
+@RequestMapping({"/api/automatic-import", "/api/import/automatic", "/api/sap-import"})
 @RequiredArgsConstructor
 public class AutomaticImportController {
     private final AutomaticImportService automaticImportService;
@@ -64,15 +64,66 @@ public class AutomaticImportController {
     }
 
     /**
-     * Run import immediately
+     * Run import immediately. Both /run and /run-now call the same service as the scheduler.
+     * POST /api/import/automatic/run
      * POST /api/automatic-import/run-now
      */
-    @PostMapping("/run-now")
+    @PostMapping({"/run", "/run-now"})
     @PreAuthorize("hasAnyAuthority('import.data','sap.config','masters.edit')")
     public ResponseEntity<ImportHistoryDto> runNow(
             @RequestParam(required = false) Long organizationId,
-            @RequestParam(defaultValue = "true") boolean force) {
-        return ResponseEntity.ok(automaticImportService.runNow(organizationId, force));
+            @RequestParam(defaultValue = "false") boolean force,
+            @RequestBody(required = false) AutomaticImportConfigRequest request) {
+        Long effectiveOrgId = organizationId != null ? organizationId : (request != null ? request.organizationId() : null);
+        return ResponseEntity.ok(automaticImportService.runNow(effectiveOrgId, force));
+    }
+
+    /** GET /api/automatic-import/scheduler — flexible daily schedule list. */
+    @GetMapping("/scheduler")
+    @PreAuthorize("hasAnyAuthority('sap.config','masters.edit','import.data','view.inventory')")
+    public ResponseEntity<SapImportSchedulerDto> getScheduler(
+            @RequestParam(required = false) Long organizationId) {
+        return ResponseEntity.ok(automaticImportService.getScheduler(organizationId));
+    }
+
+    /** PUT /api/automatic-import/scheduler — replace the full daily schedule list. */
+    @PutMapping("/scheduler")
+    @PreAuthorize("hasAnyAuthority('sap.config','masters.edit')")
+    public ResponseEntity<SapImportSchedulerDto> saveScheduler(
+            @RequestParam(required = false) Long organizationId,
+            @RequestBody SapImportSchedulerSaveRequest request) {
+        SapImportSchedulerSaveRequest body = request == null
+                ? new SapImportSchedulerSaveRequest(null, List.of()) : request;
+        return ResponseEntity.ok(automaticImportService.saveScheduler(
+                organizationId, body.enabled(), body.importDirectory(), body.timezone(), body.schedules()));
+    }
+
+    /** POST /api/automatic-import/scheduler/schedules */
+    @PostMapping("/scheduler/schedules")
+    @PreAuthorize("hasAnyAuthority('sap.config','masters.edit')")
+    public ResponseEntity<SapImportSchedulerDto> addSchedule(
+            @RequestParam(required = false) Long organizationId,
+            @RequestBody SapImportScheduleRequest request) {
+        return ResponseEntity.ok(automaticImportService.addSchedule(organizationId, request));
+    }
+
+    /** PUT /api/automatic-import/scheduler/schedules/{id} */
+    @PutMapping("/scheduler/schedules/{id}")
+    @PreAuthorize("hasAnyAuthority('sap.config','masters.edit')")
+    public ResponseEntity<SapImportSchedulerDto> updateSchedule(
+            @RequestParam(required = false) Long organizationId,
+            @PathVariable Long id,
+            @RequestBody SapImportScheduleRequest request) {
+        return ResponseEntity.ok(automaticImportService.updateSchedule(organizationId, id, request));
+    }
+
+    /** DELETE /api/automatic-import/scheduler/schedules/{id} */
+    @DeleteMapping("/scheduler/schedules/{id}")
+    @PreAuthorize("hasAnyAuthority('sap.config','masters.edit')")
+    public ResponseEntity<SapImportSchedulerDto> deleteSchedule(
+            @RequestParam(required = false) Long organizationId,
+            @PathVariable Long id) {
+        return ResponseEntity.ok(automaticImportService.deleteSchedule(organizationId, id));
     }
 
     /**

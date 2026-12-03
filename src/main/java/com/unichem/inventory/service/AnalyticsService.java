@@ -187,9 +187,7 @@ public class AnalyticsService {
         String plant = InventoryService.Filter.all(f.plant()) ? "All" : f.plant();
         String level = !"All".equals(plant) ? "unit" : !"All".equals(bu) ? "bu" : "org";
 
-        List<ActionItem> acts = actions.visible().stream()
-                .filter(a -> "All".equals(bu) || bu.equals(a.getBuCode()))
-                .filter(a -> "All".equals(plant) || plant.equals(a.getPlant())).toList();
+        List<ActionItem> acts = scopedActions(bu, plant);
 
         Map<String, Object> totalsMap = agg(d, t);
         applyConsumableKpis(totalsMap, d, t);
@@ -257,9 +255,11 @@ public class AnalyticsService {
         out.put("businessUnitComparison", buComp.businessUnits());
         out.put("businessUnitComparisonTotal", buComp.total());
 
-        // Visibility — category × stock status (with batchCount per category and per status)
-        out.put("byCategory", MAT_TYPES.stream().map(c -> {
-            List<CalcItem> r = d.stream().filter(x -> c.equals(x.matType())).toList();
+        // Visibility — category × stock status (with batchCount per category and per status).
+        // Categories come from the filtered inventory rows (resolved by CalcService), never a fixed list.
+        out.put("byCategory", groupByCategory(d).entrySet().stream().map(e -> {
+            String c = e.getKey();
+            List<CalcItem> r = e.getValue();
             long uCount = r.stream().filter(x -> x.unrestrictedQty() > 0).count();
             long qCount = r.stream().filter(x -> x.qualityQty() > 0).count();
             long bCount = r.stream().filter(x -> x.blockedQty() > 0).count();
@@ -270,8 +270,8 @@ public class AnalyticsService {
             Map<String, Object> cm = new LinkedHashMap<>();
             cm.put("category", c);
             cm.put("c", c);
-            cm.put("short", SHORT.get(c));
-            cm.put("shortCode", SHORT.get(c));
+            cm.put("short", SHORT.getOrDefault(c, c));
+            cm.put("shortCode", SHORT.getOrDefault(c, c));
             cm.put("n", r.size());
             cm.put("batchCount", r.size());
             cm.put("u", uVal);
@@ -289,7 +289,11 @@ public class AnalyticsService {
             cm.put("v", totVal);
             cm.put("totalValue", totVal);
             return cm;
-        }).toList());
+        }).sorted(Comparator.comparingDouble((Map<String, Object> r) -> ((Number) r.get("totalValue")).doubleValue()).reversed())
+                .toList());
+
+        // Category-wise position uses exactly the same filtered rows and actions as the location-wise children.
+        out.put("categoryPosition", buildCategoryPosition(d, acts, t, totalsMap, bu, plant, level));
         double totalVal = ((Number) totalsMap.get("v")).doubleValue();
         double uTotalVal = ((Number) totalsMap.get("u")).doubleValue();
         double qTotalVal = ((Number) totalsMap.get("q")).doubleValue();
@@ -362,6 +366,163 @@ public class AnalyticsService {
         out.put("upcomingActions", oac.upcomingActions());
         out.put("fefoStatus", fefo);
         return out;
+    }
+
+    /**
+     * Dedicated Inventory Position API grouped by the dynamic material Category field.
+     * It shares the exact filtered CalcItem rows and aggregation rules used by the dashboard's
+     * location-wise position, so only the grouping dimension differs.
+     */
+    @Transactional(readOnly = true)
+    public Map<String, Object> categoryPosition(InventoryService.Filter f) {
+        Thresholds t = settings.thresholds();
+        List<CalcItem> d = inventory.calculated(f).stream().filter(f::test).toList();
+        String bu = InventoryService.Filter.all(f.bu()) ? "All" : f.bu();
+        String plant = InventoryService.Filter.all(f.plant()) ? "All" : f.plant();
+        String level = !"All".equals(plant) ? "unit" : !"All".equals(bu) ? "bu" : "org";
+        List<ActionItem> acts = scopedActions(bu, plant);
+        Map<String, Object> totals = agg(d, t);
+        return buildCategoryPosition(d, acts, t, totals, bu, plant, level);
+    }
+
+    private Map<String, Object> buildCategoryPosition(
+            List<CalcItem> d,
+            List<ActionItem> acts,
+            Thresholds t,
+            Map<String, Object> totals,
+            String bu,
+            String plant,
+            String level) {
+        Map<String, List<CalcItem>> groups = groupByCategory(d);
+        Map<String, String> categoryByItemKey = new HashMap<>();
+        for (CalcItem x : d) {
+            if (x.itemKey() != null && !x.itemKey().isBlank()) {
+                categoryByItemKey.putIfAbsent(x.itemKey(), categoryOf(x));
+            }
+        }
+        Map<String, long[]> actionCounts = new HashMap<>();
+        for (ActionItem a : acts) {
+            String category = a.getItemKey() == null ? null : categoryByItemKey.get(a.getItemKey());
+            if (category == null) continue;
+            long[] counts = actionCounts.computeIfAbsent(category, k -> new long[2]);
+            if (!"Closed".equals(a.getStage())) counts[0]++;
+            if (ActionService.overdue(a)) counts[1]++;
+        }
+
+        double overallValue = totals.get("v") instanceof Number n ? n.doubleValue() : 0D;
+        List<Map<String, Object>> rows = groups.entrySet().stream().map(e -> {
+            String category = e.getKey();
+            Map<String, Object> agg = agg(e.getValue(), t);
+            double value = ((Number) agg.get("v")).doubleValue();
+            long[] counts = actionCounts.getOrDefault(category, new long[2]);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("category", category);
+            row.put("label", category);
+            row.put("key", category);
+            row.put("batches", agg.get("batchCount"));
+            row.put("batchCount", agg.get("batchCount"));
+            row.put("n", agg.get("batchCount"));
+            row.put("totalValue", value);
+            row.put("v", value);
+            row.put("share", overallValue > 0 ? (value * 100.0) / overallValue : 0.0);
+            row.put("unrestricted", agg.get("u"));
+            row.put("unrestrictedValue", agg.get("u"));
+            row.put("u", agg.get("u"));
+            row.put("quality", agg.get("q"));
+            row.put("qualityValue", agg.get("q"));
+            row.put("q", agg.get("q"));
+            row.put("blocked", agg.get("b"));
+            row.put("blockedValue", agg.get("b"));
+            row.put("b", agg.get("b"));
+            row.put("agedOver180", agg.get("aged"));
+            row.put("aged", agg.get("aged"));
+            row.put("expiryWithin180", agg.get("exp"));
+            row.put("exp", agg.get("exp"));
+            row.put("expired", agg.get("expd"));
+            row.put("expd", agg.get("expd"));
+            row.put("consumables", agg.get("cons"));
+            row.put("cons", agg.get("cons"));
+            row.put("exceptions", agg.get("exc"));
+            row.put("exc", agg.get("exc"));
+            row.put("open", counts[0]);
+            row.put("overdue", counts[1]);
+            return row;
+        }).sorted(Comparator.comparingDouble((Map<String, Object> r) -> ((Number) r.get("totalValue")).doubleValue()).reversed())
+                .toList();
+
+        long open = rows.stream().mapToLong(r -> ((Number) r.get("open")).longValue()).sum();
+        long overdue = rows.stream().mapToLong(r -> ((Number) r.get("overdue")).longValue()).sum();
+        Map<String, Object> total = new LinkedHashMap<>();
+        total.put("category", "Total");
+        total.put("label", positionTotalLabel(bu, plant));
+        total.put("unit", settingOrDefault("currency", "INR"));
+        total.put("batches", totals.get("batchCount"));
+        total.put("batchCount", totals.get("batchCount"));
+        total.put("n", totals.get("batchCount"));
+        total.put("totalValue", overallValue);
+        total.put("v", overallValue);
+        total.put("share", overallValue > 0 ? 100.0 : 0.0);
+        total.put("unrestricted", totals.get("u"));
+        total.put("unrestrictedValue", totals.get("u"));
+        total.put("u", totals.get("u"));
+        total.put("quality", totals.get("q"));
+        total.put("qualityValue", totals.get("q"));
+        total.put("q", totals.get("q"));
+        total.put("blocked", totals.get("b"));
+        total.put("blockedValue", totals.get("b"));
+        total.put("b", totals.get("b"));
+        total.put("agedOver180", totals.get("aged"));
+        total.put("aged", totals.get("aged"));
+        total.put("expiryWithin180", totals.get("exp"));
+        total.put("exp", totals.get("exp"));
+        total.put("expired", totals.get("expd"));
+        total.put("expd", totals.get("expd"));
+        total.put("consumables", totals.get("cons"));
+        total.put("cons", totals.get("cons"));
+        total.put("exceptions", totals.get("exc"));
+        total.put("exc", totals.get("exc"));
+        total.put("open", open);
+        total.put("overdue", overdue);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("level", level);
+        out.put("bu", bu);
+        out.put("plant", plant);
+        out.put("thresholds", t);
+        out.put("rows", rows);
+        out.put("total", total);
+        return out;
+    }
+
+    private List<ActionItem> scopedActions(String bu, String plant) {
+        return actions.visible().stream()
+                .filter(a -> "All".equals(bu) || bu.equals(a.getBuCode()))
+                .filter(a -> "All".equals(plant) || plant.equals(a.getPlant())).toList();
+    }
+
+    private String positionTotalLabel(String bu, String plant) {
+        if (!"All".equals(plant)) return plant;
+        if (!"All".equals(bu)) return bu;
+        String company = settingOrDefault("companyName", "Entire Organization");
+        return company.isBlank() ? "Entire Organization" : company;
+    }
+
+    private String settingOrDefault(String key, String fallback) {
+        String value = settings.get(key, fallback);
+        return value == null || value.isBlank() ? fallback : value;
+    }
+
+    private static String categoryOf(CalcItem x) {
+        String category = x == null ? null : x.matType();
+        return category == null || category.isBlank() ? "Unassigned" : category.trim();
+    }
+
+    private static Map<String, List<CalcItem>> groupByCategory(List<CalcItem> items) {
+        Map<String, List<CalcItem>> groups = new LinkedHashMap<>();
+        for (CalcItem x : items) {
+            groups.computeIfAbsent(categoryOf(x), k -> new ArrayList<>()).add(x);
+        }
+        return groups;
     }
 
     private Map<String, Object> kid(String key, String kind, String sub, List<CalcItem> l, List<ActionItem> acts, Thresholds t) {

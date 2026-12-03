@@ -67,6 +67,40 @@ public class ReportController {
         return analytics.dashboard(InventoryController.filter(bu, plant, cat, status, dept, loc, q, minValue, from, to));
     }
 
+    /**
+     * Inventory Position grouped by the dynamic material Category (not storage location).
+     * Uses the same filter contract and business rules as the dashboard position endpoint.
+     */
+    @GetMapping({"/category-position", "/dashboard/category-position"}) @PreAuthorize("hasAuthority('view.inventory')")
+    public Map<String, Object> categoryPosition(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String loc,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) Double minValue,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to) {
+        return analytics.categoryPosition(InventoryController.filter(
+                bu,
+                plant,
+                pick(cat, category),
+                pick(status, stockStatus),
+                pick(dept, department),
+                loc,
+                pick(q, search),
+                minValue,
+                from,
+                to
+        ));
+    }
+
     @GetMapping({"/identification-prioritization", "/prioritization"}) @PreAuthorize("hasAuthority('view.inventory')")
     public ResponseEntity<IdentificationPrioritizationResponseDto> identificationPrioritization(
             @RequestParam(required = false) String bu,

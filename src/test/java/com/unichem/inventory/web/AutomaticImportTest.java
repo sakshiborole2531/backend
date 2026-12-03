@@ -35,6 +35,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
@@ -72,6 +73,7 @@ class AutomaticImportTest {
     @Mock private SnapshotService snapshotService;
     @Mock private AuditService auditService;
     @Mock private DataQualityService dataQualityService;
+    @Mock private SapImportScheduleRepository scheduleRepo;
 
     private CurrentUserService currentUserService;
     private MasterLookup masterLookup;
@@ -91,13 +93,17 @@ class AutomaticImportTest {
     private final Map<String, BusinessUnit> buStore = new LinkedHashMap<>();
     private final Map<String, MaterialTypeMap> mtypeStore = new LinkedHashMap<>();
     private final Map<String, AppUser> userStore = new LinkedHashMap<>();
+    private final Map<Long, List<SapImportSchedule>> scheduleStore = new LinkedHashMap<>();
+    private final Map<Long, SapImportSchedule> scheduleById = new LinkedHashMap<>();
 
     private long nextConfigId = 1L;
     private long nextHistoryId = 1L;
     private long nextInventoryId = 1L;
+    private long nextScheduleId = 1L;
 
     @BeforeEach
     void setUp() {
+        CalculationCache.clearGlobal();
         SecurityContextHolder.clearContext();
         configStore.clear();
         historyStore.clear();
@@ -108,9 +114,12 @@ class AutomaticImportTest {
         buStore.clear();
         mtypeStore.clear();
         userStore.clear();
+        scheduleStore.clear();
+        scheduleById.clear();
         nextConfigId = 1L;
         nextHistoryId = 1L;
         nextInventoryId = 1L;
+        nextScheduleId = 1L;
 
         objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         currentUserService = new CurrentUserService(userRepo, roleRepo, plantRepo);
@@ -121,6 +130,7 @@ class AutomaticImportTest {
         automaticImportService = new AutomaticImportService(
                 configRepo, historyRepo, plantRepo, importService, currentUserService, auditService,
                 null, tempDir.toString() + ";C:\\Inventory_Sap");
+        automaticImportService.setScheduleRepo(scheduleRepo);
         controller = new AutomaticImportController(automaticImportService);
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new ApiExceptionHandler())
@@ -152,6 +162,27 @@ class AutomaticImportTest {
             Long id = inv.getArgument(0);
             return Optional.ofNullable(configStore.get(id)).map(this::cloneConfig);
         });
+        lenient().when(configRepo.findByEnabledTrue()).thenAnswer(inv -> configStore.values().stream()
+                .filter(AutomaticImportConfiguration::isEnabled)
+                .map(this::cloneConfig)
+                .toList());
+        lenient().when(configRepo.claimLock(anyLong(), anyString(), any(OffsetDateTime.class), any(OffsetDateTime.class)))
+                .thenAnswer(inv -> {
+                    Long id = inv.getArgument(0);
+                    OffsetDateTime now = inv.getArgument(2);
+                    OffsetDateTime staleBefore = inv.getArgument(3);
+                    AutomaticImportConfiguration c = configStore.get(id);
+                    if (c == null) return 0;
+                    if (c.getLockAcquiredAt() != null && c.getLockAcquiredAt().isAfter(staleBefore)) {
+                        return 0;
+                    }
+                    c.setLockAcquiredAt(now);
+                    c.setLockedBy(inv.getArgument(1));
+                    c.setLastExecutionAt(now);
+                    c.setLastImportStatus("RUNNING");
+                    configStore.put(id, c);
+                    return 1;
+                });
         lenient().when(configRepo.save(any(AutomaticImportConfiguration.class))).thenAnswer(inv -> {
             AutomaticImportConfiguration c = inv.getArgument(0);
             if (c.getId() == null) c.setId(nextConfigId++);
@@ -159,6 +190,48 @@ class AutomaticImportTest {
             configStore.put(copy.getId(), copy);
             return cloneConfig(copy);
         });
+        lenient().when(scheduleRepo.findBySchedulerConfigIdOrderByScheduleTimeAsc(anyLong())).thenAnswer(inv -> {
+            Long configId = inv.getArgument(0);
+            List<SapImportSchedule> rows = scheduleStore.getOrDefault(configId, List.of()).stream()
+                    .map(this::cloneSchedule)
+                    .toList();
+            return new ArrayList<>(rows);
+        });
+        lenient().when(scheduleRepo.findById(anyLong())).thenAnswer(inv -> {
+            Long id = inv.getArgument(0);
+            return Optional.ofNullable(scheduleById.get(id)).map(this::cloneSchedule);
+        });
+        lenient().when(scheduleRepo.save(any(SapImportSchedule.class))).thenAnswer(inv -> {
+            SapImportSchedule saved = inv.getArgument(0);
+            if (saved.getId() == null) saved.setId(nextScheduleId++);
+            SapImportSchedule copy = cloneSchedule(saved);
+            scheduleById.put(copy.getId(), copy);
+            List<SapImportSchedule> rows = scheduleStore.computeIfAbsent(copy.getSchedulerConfigId(), k -> new ArrayList<>());
+            // Upsert semantics: an existing schedule row (same id) replaces the prior row instead of duplicating.
+            Optional<SapImportSchedule> existing = rows.stream()
+                    .filter(r -> Objects.equals(r.getId(), copy.getId()))
+                    .findFirst();
+            if (existing.isPresent()) rows.remove(existing.get());
+            rows.add(copy);
+            return copy;
+        });
+        lenient().doAnswer(inv -> {
+            SapImportSchedule target = inv.getArgument(0);
+            scheduleById.remove(target.getId());
+            List<SapImportSchedule> rows = scheduleStore.get(target.getSchedulerConfigId());
+            if (rows != null) rows.removeIf(r -> r.getId().equals(target.getId()));
+            return target;
+        }).when(scheduleRepo).delete(any(SapImportSchedule.class));
+        lenient().doAnswer(inv -> {
+            List<SapImportSchedule> rows = inv.getArgument(0);
+            if (rows != null) {
+                for (SapImportSchedule row : rows) {
+                    scheduleById.remove(row.getId());
+                }
+                scheduleStore.clear();
+            }
+            return null;
+        }).when(scheduleRepo).deleteAll(any());
 
         // ImportHistoryRepository
         lenient().when(historyRepo.save(any(ImportHistory.class))).thenAnswer(inv -> {
@@ -209,6 +282,8 @@ class AutomaticImportTest {
         lenient().when(slocRepo.findAll()).thenReturn(List.of());
         lenient().when(settingsService.thresholds()).thenReturn(
                 new Thresholds(180, 180, 365, 180, 90, 90, 30, 500000.0, 4));
+        lenient().when(inventoryRepo.inventoryFingerprint()).thenAnswer(inv ->
+                new Object[]{(long) inventoryStore.size(), java.time.OffsetDateTime.now(java.time.ZoneOffset.UTC)});
         lenient().when(userRepo.findByUsernameIgnoreCase(anyString())).thenAnswer(inv ->
                 Optional.ofNullable(userStore.get(inv.<String>getArgument(0).toLowerCase())));
     }
@@ -278,6 +353,8 @@ class AutomaticImportTest {
         c.setConfiguredFilePath(s.getConfiguredFilePath());
         c.setImportFrequencyHours(s.getImportFrequencyHours());
         c.setImportMode(s.getImportMode());
+        c.setTimezone(s.getTimezone());
+        c.setScheduledStartTime(s.getScheduledStartTime());
         c.setSkipUnchangedFile(s.isSkipUnchangedFile());
         c.setScopeBuCode(s.getScopeBuCode());
         c.setScopePlantName(s.getScopePlantName());
@@ -286,6 +363,15 @@ class AutomaticImportTest {
         c.setLastSuccessfulImportAt(s.getLastSuccessfulImportAt());
         c.setLastImportedFileModifiedAt(s.getLastImportedFileModifiedAt());
         c.setLastImportedFileSize(s.getLastImportedFileSize());
+        c.setLastImportedFileSha256(s.getLastImportedFileSha256());
+        c.setCurrentFilePresent(s.isCurrentFilePresent());
+        c.setCurrentFilePath(s.getCurrentFilePath());
+        c.setCurrentFileSha256(s.getCurrentFileSha256());
+        c.setCurrentFileSize(s.getCurrentFileSize());
+        c.setCurrentFileModifiedAt(s.getCurrentFileModifiedAt());
+        c.setCurrentFileCreatedAt(s.getCurrentFileCreatedAt());
+        c.setCurrentFileProcessedAt(s.getCurrentFileProcessedAt());
+        c.setCurrentFileHistoryId(s.getCurrentFileHistoryId());
         c.setNextExecutionAt(s.getNextExecutionAt());
         c.setLastImportStatus(s.getLastImportStatus());
         c.setLastImportMessage(s.getLastImportMessage());
@@ -297,6 +383,17 @@ class AutomaticImportTest {
         c.setUpdatedBy(s.getUpdatedBy());
         c.setVersion(s.getVersion());
         return c;
+    }
+
+    private SapImportSchedule cloneSchedule(SapImportSchedule s) {
+        SapImportSchedule copy = new SapImportSchedule();
+        copy.setId(s.getId());
+        copy.setSchedulerConfigId(s.getSchedulerConfigId());
+        copy.setScheduleTime(s.getScheduleTime());
+        copy.setEnabled(s.isEnabled());
+        copy.setCreatedAt(s.getCreatedAt());
+        copy.setUpdatedAt(s.getUpdatedAt());
+        return copy;
     }
 
     private Path writeSapExcelFile(String fileName, List<List<String>> dataRows) throws Exception {
@@ -349,7 +446,7 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.configuredFolderPath").value(folder))
                 .andExpect(jsonPath("$.configuredFileName").value("SAP_Inventory.xlsx"))
                 .andExpect(jsonPath("$.importFrequencyHours").value(24))
-                .andExpect(jsonPath("$.importMode").value("REPLACE_IN_SCOPE"))
+                .andExpect(jsonPath("$.importMode").value("upsert"))
                 .andExpect(jsonPath("$.enabled").value(false));
 
         mockMvc.perform(get("/api/automatic-import/config"))
@@ -362,22 +459,32 @@ class AutomaticImportTest {
     @DisplayName("2. Enable and disable automation and verify 24-hour nextExecutionAt calculation")
     void enableAndDisableAutomation() throws Exception {
         OffsetDateTime before = OffsetDateTime.now();
+        SapImportSchedule enabledSchedule = new SapImportSchedule();
+        enabledSchedule.setId(1L);
+        enabledSchedule.setSchedulerConfigId(1L);
+        enabledSchedule.setScheduleTime(LocalTime.parse("06:30"));
+        enabledSchedule.setEnabled(true);
+        scheduleStore.computeIfAbsent(1L, k -> new ArrayList<>()).add(enabledSchedule);
+        scheduleById.put(1L, enabledSchedule);
 
         mockMvc.perform(post("/api/automatic-import/enable"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.enabled").value(true))
-                .andExpect(jsonPath("$.status").value("WAITING_FOR_NEXT_IMPORT"))
+                .andExpect(jsonPath("$.status").value("Waiting for Next Import"))
+                .andExpect(jsonPath("$.statusCode").value("WAITING_FOR_NEXT_IMPORT"))
                 .andExpect(jsonPath("$.importFrequencyHours").value(24))
                 .andExpect(jsonPath("$.nextExecutionAt").isNotEmpty());
 
         AutomaticImportStatusDto enabledStatus = automaticImportService.getStatus(1L);
-        assertThat(enabledStatus.nextExecutionAt()).isAfter(before.plusHours(23).plusMinutes(55));
+        // The earliest enabled dynamic schedule is honoured; the next run is within 24 hours.
+        assertThat(enabledStatus.nextExecutionAt()).isAfter(before);
         assertThat(enabledStatus.nextExecutionAt()).isBefore(before.plusHours(24).plusMinutes(5));
 
         mockMvc.perform(post("/api/automatic-import/disable"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.enabled").value(false))
-                .andExpect(jsonPath("$.status").value("DISABLED"))
+                .andExpect(jsonPath("$.status").value("Disabled"))
+                .andExpect(jsonPath("$.statusCode").value("DISABLED"))
                 .andExpect(jsonPath("$.nextExecutionAt").doesNotExist());
     }
 
@@ -401,12 +508,12 @@ class AutomaticImportTest {
         assertThatThrownBy(() -> automaticImportService.validateAndResolvePaths(
                 tempDir.toString(), "SAP_Inventory.txt", null, false))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Only .xlsx and .xls files are supported");
+                .hasMessageContaining("Only .xlsx, .xls and .csv files are supported");
     }
 
-    // 4. Import the first inventory file, then replace file contents on Day 2 and import updated data
+    // 4. Import the first inventory file, then update an existing batch and add new batches on Day 2
     @Test
-    @DisplayName("4. Import Day 1 Excel file and replace with updated Day 2 Excel file contents")
+    @DisplayName("4. Import Day 1 Excel file, then update existing and add new records from Day 2")
     void importFirstFileAndReplaceWithUpdatedFile() throws Exception {
         // Day 1 file: 2 batches
         Path file = writeSapExcelFile("SAP_Inventory.xlsx", List.of(
@@ -423,9 +530,9 @@ class AutomaticImportTest {
         assertThat(day1.addedRecords()).isEqualTo(2);
         assertThat(inventoryStore.values()).extracting(InventoryItem::getCode).containsExactlyInAnyOrder("RM-101", "FG-201");
 
-        // Day 2: Replace Excel file at the same path with new contents (3 different/updated batches)
+        // Day 2: update the existing RM-101 batch and add two new batches at the same path
         writeSapExcelFile("SAP_Inventory.xlsx", List.of(
-                sapRow("RM-101", "Lactose IP", "1710", "RM01", "ZRAW", "B001-NEW", "250", "62500", "2026-08-01", "2027-08-01"),
+                sapRow("RM-101", "Lactose IP", "1710", "RM01", "ZRAW", "B001", "250", "62500", "2026-08-01", "2027-08-01"),
                 sapRow("RM-303", "Methanol", "1720", "RM01", "ZRAW", "B003", "1000", "42000", "2026-08-15", "2027-08-15"),
                 sapRow("FG-404", "Amlodipine", "1100", "FG01", "ZFIN", "B004", "300", "90000", "2026-09-01", "2027-09-01")
         ));
@@ -435,14 +542,18 @@ class AutomaticImportTest {
         ImportHistoryDto day2 = automaticImportService.runScheduled(1L);
         assertThat(day2.status()).isEqualTo("SUCCESS");
         assertThat(day2.importType()).isEqualTo("AUTOMATIC");
-        assertThat(day2.addedRecords()).isEqualTo(3);
+        assertThat(day2.updatedRecords()).isEqualTo(1);
+        assertThat(day2.addedRecords()).isEqualTo(2);
 
-        // Verify Day 1 records were replaced by Day 2 records
-        assertThat(inventoryStore.values()).hasSize(3);
+        // Verify the existing batch was updated in place while Day 1's second batch is preserved
+        assertThat(inventoryStore.values()).hasSize(4);
         assertThat(inventoryStore.values()).extracting(InventoryItem::getCode)
-                .containsExactlyInAnyOrder("RM-101", "RM-303", "FG-404");
-        assertThat(inventoryStore.values()).extracting(InventoryItem::getBatch)
-                .containsExactlyInAnyOrder("B001-NEW", "B003", "B004");
+                .containsExactlyInAnyOrder("RM-101", "RM-303", "FG-201", "FG-404");
+        InventoryItem updated = inventoryStore.values().stream()
+                .filter(i -> "RM-101".equals(i.getCode()) && "B001".equals(i.getBatch()))
+                .findFirst().orElseThrow();
+        assertThat(updated.getUnrestrictedQty()).isEqualByComparingTo("250");
+        assertThat(updated.getUnitCost()).isEqualByComparingTo("250");
     }
 
     // 5. Restart Spring Boot and verify schedule recovery
@@ -463,12 +574,182 @@ class AutomaticImportTest {
         persisted.setLastImportStatus("WAITING_FOR_NEXT_IMPORT");
         configStore.put(1L, persisted);
 
+        SapImportSchedule enabledSchedule = new SapImportSchedule();
+        enabledSchedule.setId(1L);
+        enabledSchedule.setSchedulerConfigId(1L);
+        enabledSchedule.setScheduleTime(LocalTime.parse("06:30"));
+        enabledSchedule.setEnabled(true);
+        scheduleStore.computeIfAbsent(1L, k -> new ArrayList<>()).add(enabledSchedule);
+        scheduleById.put(1L, enabledSchedule);
+
         // Simulate application restart
         automaticImportService.recoverSchedulesOnStartup();
 
         AutomaticImportStatusDto status = automaticImportService.getStatus(1L);
         assertThat(status.enabled()).isTrue();
         assertThat(status.nextExecutionAt()).isAfter(OffsetDateTime.now());
+    }
+
+    // 5b. Dynamic scheduler supports unlimited daily rows, updates, deletion and authoritative next run
+    @Test
+    @DisplayName("5b. Dynamic scheduler supports multiple schedules, updates, deletion and next run")
+    void dynamicSchedulerSupportsMultipleSchedulesAndNextRun() {
+        automaticImportService.saveConfig(new AutomaticImportConfigRequest(
+                1L, tempDir.toString(), "SAP_Inventory.xlsx", null, 24, "UPSERT", true, true, null, null));
+
+        SapImportSchedulerDto first = automaticImportService.addSchedule(1L, new SapImportScheduleRequest("06:30", true));
+        SapImportSchedulerDto second = automaticImportService.addSchedule(1L, new SapImportScheduleRequest("14:45", true));
+        SapImportSchedulerDto third = automaticImportService.addSchedule(1L, new SapImportScheduleRequest("22:00", false));
+        assertThat(first.schedules()).hasSize(1);
+        assertThat(second.schedules()).hasSize(2);
+        assertThat(third.schedules()).hasSize(3);
+
+        SapImportSchedulerDto updated = automaticImportService.updateSchedule(1L, first.schedules().get(0).id(), new SapImportScheduleRequest("07:00", true));
+        assertThat(updated.schedules()).hasSize(3);
+        assertThat(updated.schedules())
+                .allSatisfy(s -> assertThat(s.time()).matches("^\\d{2}:\\d{2}$"));
+
+        automaticImportService.deleteSchedule(1L, second.schedules().get(0).id());
+        SapImportSchedulerDto remaining = automaticImportService.getScheduler(1L);
+        assertThat(remaining.schedules()).hasSize(2);
+
+        AutomaticImportStatusDto disabled = automaticImportService.disable(1L);
+        assertThat(disabled.enabled()).isFalse();
+
+        AutomaticImportStatusDto enabledStatusAfterDisable = automaticImportService.enable(1L);
+        assertThat(enabledStatusAfterDisable.enabled()).isTrue();
+        assertThat(enabledStatusAfterDisable.nextExecutionAt()).isNotNull();
+    }
+
+    // 5c. Physical file replacement: new version replaces the previous file on disk (same name), no duplicates
+    @Test
+    @DisplayName("5c. New Material_Inventory.xlsx replaces the old physical file and sync log records hashes")
+    void physicalFileReplacementKeepsSingleCanonicalFileName() throws Exception {
+        Path canonical = tempDir.resolve("Material_Inventory.xlsx");
+        writeSapExcelFile("Material_Inventory.xlsx", List.of(
+                sapRow("RM-701", "Old material", "1710", "RM01", "ZRAW", "B701", "100", "10000", "2026-06-01", "2027-06-01")
+        ));
+        automaticImportService.saveConfig(new AutomaticImportConfigRequest(
+                1L, tempDir.toString(), "Material_Inventory.xlsx", canonical.toString(), 24, "UPSERT", true, true, null, null));
+        ImportHistoryDto first = automaticImportService.runNow(1L, true);
+        assertThat(first.status()).isEqualTo("SUCCESS");
+        assertThat(first.fileReplaced()).isFalse();
+        assertThat(first.fileEvent()).isEqualTo("NEW_FILE");
+        assertThat(first.eventStatus()).isEqualTo("IMPORT_SUCCESS");
+        assertThat(first.errorMessage()).contains("NEW FILE DETECTED", "IMPORT SUCCESS").doesNotContain("OLD FILE REPLACED");
+        String previousHash = first.fileHash();
+
+        // New file arrives with the same canonical name (overwritten in place) and a browser duplicate is also present.
+        Path duplicate = writeSapExcelFile("Material_Inventory (1).xlsx", List.of(
+                sapRow("RM-702", "New material", "1710", "RM01", "ZRAW", "B702", "200", "20000", "2026-07-01", "2027-07-01")
+        ));
+        writeSapExcelFile("Material_Inventory.xlsx", List.of(
+                sapRow("RM-702", "New material", "1710", "RM01", "ZRAW", "B702", "200", "20000", "2026-07-01", "2027-07-01")
+        ));
+        Files.setLastModifiedTime(canonical, FileTime.from(Instant.now().plusSeconds(300)));
+        Files.setLastModifiedTime(duplicate, FileTime.from(Instant.now().plusSeconds(300)));
+
+        ImportHistoryDto second = automaticImportService.runScheduled(1L);
+        assertThat(second.status()).isEqualTo("SUCCESS");
+        assertThat(second.fileName()).isEqualTo("Material_Inventory.xlsx");
+        assertThat(second.fileReplaced()).isTrue();
+        assertThat(second.fileEvent()).isEqualTo("REPLACED");
+        assertThat(second.eventStatus()).isEqualTo("IMPORT_SUCCESS");
+        assertThat(second.previousFileHash()).isEqualTo(previousHash);
+        assertThat(second.newFileHash()).isNotEqualTo(previousHash);
+        assertThat(second.errorMessage()).contains("NEW FILE DETECTED", "OLD FILE REPLACED", "IMPORT SUCCESS");
+        assertThat(Files.exists(tempDir.resolve("Material_Inventory (1).xlsx"))).isFalse();
+        assertThat(Files.exists(canonical)).isTrue();
+        assertThat(inventoryStore.values()).extracting(InventoryItem::getCode)
+                .containsExactlyInAnyOrder("RM-701", "RM-702");
+
+        // Scenario A: the exact same physical file must return NO_CHANGE and must not append
+        // another duplicate SKIPPED history row.
+        int historyBeforeNoChange = historyStore.size();
+        ImportHistoryDto third = automaticImportService.runScheduled(1L);
+        assertThat(third.status()).isEqualTo("SKIPPED");
+        assertThat(third.fileEvent()).isEqualTo("NO_CHANGE");
+        assertThat(third.eventStatus()).isEqualTo("NO_CHANGE");
+        assertThat(third.errorMessage()).isEqualTo("NO_CHANGE - Current physical file already imported.");
+        assertThat(historyStore).hasSize(historyBeforeNoChange);
+        assertThat(historyStore.values()).noneMatch(h -> "RUNNING".equals(h.getStatus()));
+
+        // A forced manual run is still allowed to re-import the unchanged physical file.
+        ImportHistoryDto forced = automaticImportService.runNow(1L, true);
+        assertThat(forced.status()).isEqualTo("SUCCESS");
+        assertThat(forced.fileEvent()).isEqualTo("NO_CHANGE");
+        assertThat(forced.eventStatus()).isEqualTo("IMPORT_SUCCESS");
+        assertThat(historyStore).hasSize(historyBeforeNoChange + 1);
+    }
+
+    // 5d. Full physical-file lifecycle: unchanged, deleted + re-added same hash, replaced, unstable
+    @Test
+    @DisplayName("5d. Physical file lifecycle detects NO_CHANGE, NEW_FILE after delete/re-add same hash, and REPLACED")
+    void physicalFileLifecycleDetectsDeleteAndReintroduceSameHash() throws Exception {
+        Path canonical = tempDir.resolve("Material_Inventory.xlsx");
+        writeSapExcelFile("Material_Inventory.xlsx", List.of(
+                sapRow("RM-711", "Lifecycle material", "1710", "RM01", "ZRAW", "B711", "100", "10000", "2026-06-01", "2027-06-01")
+        ));
+        automaticImportService.saveConfig(new AutomaticImportConfigRequest(
+                1L, tempDir.toString(), "Material_Inventory.xlsx", canonical.toString(), 24, "UPSERT", true, true, null, null));
+
+        ImportHistoryDto first = automaticImportService.runNow(1L, true);
+        assertThat(first.status()).isEqualTo("SUCCESS");
+        assertThat(first.fileEvent()).isEqualTo("NEW_FILE");
+        assertThat(first.eventStatus()).isEqualTo("IMPORT_SUCCESS");
+        byte[] originalBytes = Files.readAllBytes(canonical);
+        String originalHash = first.fileHash();
+
+        // Scenario B: the file is deleted, a run observes the absence, then the same bytes arrive again.
+        Files.delete(canonical);
+        ImportHistoryDto absent = automaticImportService.runNow(1L, false);
+        assertThat(absent.status()).isEqualTo("SKIPPED");
+        assertThat(absent.fileEvent()).isEqualTo("NONE");
+        assertThat(absent.eventStatus()).isEqualTo("NONE");
+        assertThat(configStore.get(1L).isCurrentFilePresent()).isFalse();
+
+        Files.write(canonical, originalBytes);
+        Files.setLastModifiedTime(canonical, FileTime.from(Instant.now().plusSeconds(30)));
+        ImportHistoryDto reintroduced = automaticImportService.runNow(1L, false);
+        assertThat(reintroduced.status()).isEqualTo("SUCCESS");
+        assertThat(reintroduced.fileEvent()).isEqualTo("NEW_FILE");
+        assertThat(reintroduced.eventStatus()).isEqualTo("IMPORT_SUCCESS");
+        assertThat(reintroduced.fileHash()).isEqualTo(originalHash);
+        assertThat(configStore.get(1L).isCurrentFilePresent()).isTrue();
+
+        // Scenario A: the same physical file is now unchanged and must not add a SKIPPED history row.
+        int historyBeforeNoChange = historyStore.size();
+        ImportHistoryDto unchanged = automaticImportService.runNow(1L, false);
+        assertThat(unchanged.status()).isEqualTo("SKIPPED");
+        assertThat(unchanged.fileEvent()).isEqualTo("NO_CHANGE");
+        assertThat(unchanged.eventStatus()).isEqualTo("NO_CHANGE");
+        assertThat(unchanged.errorMessage()).isEqualTo("NO_CHANGE - Current physical file already imported.");
+        assertThat(historyStore).hasSize(historyBeforeNoChange);
+
+        // Scenario C: a different workbook is written over the canonical physical file.
+        writeSapExcelFile("Material_Inventory.xlsx", List.of(
+                sapRow("RM-712", "Replacement material", "1710", "RM01", "ZRAW", "B712", "250", "25000", "2026-07-01", "2027-07-01")
+        ));
+        Files.setLastModifiedTime(canonical, FileTime.from(Instant.now().plusSeconds(60)));
+        ImportHistoryDto replaced = automaticImportService.runNow(1L, false);
+        assertThat(replaced.status()).isEqualTo("SUCCESS");
+        assertThat(replaced.fileEvent()).isEqualTo("REPLACED");
+        assertThat(replaced.eventStatus()).isEqualTo("IMPORT_SUCCESS");
+        assertThat(replaced.fileReplaced()).isTrue();
+        assertThat(Files.exists(canonical)).isTrue();
+        assertThat(Files.list(tempDir)
+                .map(p -> p.getFileName().toString())
+                .filter(n -> n.startsWith("Material_Inventory")))
+                .containsExactly("Material_Inventory.xlsx");
+
+        // Scenario D: an unstable/empty file is never imported.
+        int historyBeforeUnstable = historyStore.size();
+        Files.write(canonical, new byte[0]);
+        assertThatThrownBy(() -> automaticImportService.runNow(1L, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("empty");
+        assertThat(historyStore).hasSize(historyBeforeUnstable);
+        assertThat(configStore.get(1L).getLastImportStatus()).isEqualTo("FAILED");
     }
 
     // 6. Prevent overlapping imports
@@ -490,6 +771,10 @@ class AutomaticImportTest {
         assertThatThrownBy(() -> automaticImportService.runNow(1L, true))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("lock");
+
+        // The losing trigger must not overwrite the running instance's lock or write a failure.
+        assertThat(configStore.get(1L).getLockedBy()).isEqualTo("other-instance");
+        assertThat(historyStore.values()).noneMatch(h -> "FAILED".equals(h.getStatus()));
     }
 
     // 7. Reject invalid Excel files & verify failed imports preserve previous inventory, actions, and snapshots
@@ -522,14 +807,15 @@ class AutomaticImportTest {
 
         // Verify failure was recorded in ImportHistory and status updated to FAILED
         AutomaticImportStatusDto status = automaticImportService.getStatus(1L);
-        assertThat(status.status()).isEqualTo("FAILED");
+        assertThat(status.statusCode()).isEqualTo("FAILED");
+        assertThat(status.status()).isEqualTo("Import Failed");
         assertThat(status.lastImportMessage()).contains("Validation failed");
         assertThat(historyStore.values()).anyMatch(h -> "FAILED".equals(h.getStatus()));
     }
 
-    // 8. Verify authorized scope restrictions (REPLACE_IN_SCOPE only replaces records within scope)
+    // 8. Verify authorized scope restrictions (automatic upsert only writes records within scope)
     @Test
-    @DisplayName("8. Verify REPLACE_IN_SCOPE only replaces inventory within the authorized plant scope and preserves other plants")
+    @DisplayName("8. Verify automatic upsert only writes inventory within the authorized plant scope and preserves other plants")
     void verifyAuthorizedScopeRestrictions() throws Exception {
         // Seed initial inventory across two plants: PITHAMPUR-API and Baddi-1
         InventoryItem pithampurItem = new InventoryItem();
@@ -566,9 +852,9 @@ class AutomaticImportTest {
         ImportHistoryDto res = automaticImportService.runNow(1L, true);
         assertThat(res.status()).isEqualTo("SUCCESS");
 
-        // PITHAMPUR-API old item was replaced by RM-NEW-API, while Baddi-1 item (FG-BADDI-KEEP) was preserved!
+        // RM-NEW-API was added for PITHAMPUR-API, while the old Pithampur row and Baddi-1 row were preserved.
         assertThat(inventoryStore.values()).extracting(InventoryItem::getCode)
-                .containsExactlyInAnyOrder("FG-BADDI-KEEP", "RM-NEW-API");
+                .containsExactlyInAnyOrder("FG-BADDI-KEEP", "RM-OLD-API", "RM-NEW-API");
     }
 
     // 9. Verify REST endpoints for run-now, status, history list, and history details
@@ -590,7 +876,8 @@ class AutomaticImportTest {
         mockMvc.perform(get("/api/automatic-import/status"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.enabled").value(true))
-                .andExpect(jsonPath("$.status").value("WAITING_FOR_NEXT_IMPORT"))
+                .andExpect(jsonPath("$.status").value("Waiting for Next Import"))
+                .andExpect(jsonPath("$.statusCode").value("WAITING_FOR_NEXT_IMPORT"))
                 .andExpect(jsonPath("$.configuredFileName").value("SAP_Inventory.xlsx"))
                 .andExpect(jsonPath("$.lastSuccessfulImportAt").isNotEmpty());
 
@@ -1128,6 +1415,7 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.monitoringPage.items[1].responsible").value("Production · A. Sharma"));
 
         // Test Shelf-Life Band filter (0_30) + Search filter (MYCLAV) on /api/inventory/expiry/details
+        int expectedRm101Days = (int) java.time.temporal.ChronoUnit.DAYS.between(LocalDate.now(), rm101.getExpiryDate());
         invMvc.perform(get("/api/inventory/expiry/details")
                         .param("shelfLifeBand", "0_30")
                         .param("search", "MYCLAV")
@@ -1137,7 +1425,7 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.totalElements").value(1))
                 .andExpect(jsonPath("$.totalValue").value(50000.0))
                 .andExpect(jsonPath("$.items[0].materialCode").value("RM-101"))
-                .andExpect(jsonPath("$.items[0].remainingDays").value(15));
+                .andExpect(jsonPath("$.items[0].remainingDays").value(expectedRm101Days));
 
         // Test Expiry Monitoring CSV Export respecting Shelf-Life Band + Search filters
         String expiryCsv = invMvc.perform(get("/api/inventory/expiry/export/csv")

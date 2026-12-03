@@ -1,5 +1,6 @@
 package com.unichem.inventory.dto;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
 import jakarta.validation.constraints.*;
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -398,15 +399,35 @@ public final class Dtos {
 
     public record AutomaticImportConfigRequest(
             Long organizationId,
-            String configuredFolderPath,
-            String configuredFileName,
-            String configuredFilePath,
-            Integer importFrequencyHours,
+            @JsonAlias("folderPath") String configuredFolderPath,
+            @JsonAlias("fileName") String configuredFileName,
+            @JsonAlias("filePath") String configuredFilePath,
+            @JsonAlias("frequencyHours") Integer importFrequencyHours,
+            @JsonAlias("startTime") String scheduledStartTime,
             String importMode,
             Boolean enabled,
             Boolean skipUnchangedFile,
             String scopeBuCode,
-            String scopePlantName) {}
+            String scopePlantName,
+            String timezone) {
+
+        /** Backwards-compatible constructor used by existing callers. */
+        public AutomaticImportConfigRequest(Long organizationId, String configuredFolderPath, String configuredFileName,
+                                            String configuredFilePath, Integer importFrequencyHours, String startTime,
+                                            String importMode, Boolean enabled, Boolean skipUnchangedFile,
+                                            String scopeBuCode, String scopePlantName) {
+            this(organizationId, configuredFolderPath, configuredFileName, configuredFilePath, importFrequencyHours,
+                    startTime, importMode, enabled, skipUnchangedFile, scopeBuCode, scopePlantName, null);
+        }
+
+        /** Legacy constructor without a scheduled start time. */
+        public AutomaticImportConfigRequest(Long organizationId, String configuredFolderPath, String configuredFileName,
+                                            String configuredFilePath, Integer importFrequencyHours, String importMode,
+                                            Boolean enabled, Boolean skipUnchangedFile, String scopeBuCode, String scopePlantName) {
+            this(organizationId, configuredFolderPath, configuredFileName, configuredFilePath, importFrequencyHours,
+                    null, importMode, enabled, skipUnchangedFile, scopeBuCode, scopePlantName, null);
+        }
+    }
 
     public record AutomaticImportConfigDto(
             Long id,
@@ -429,7 +450,18 @@ public final class Dtos {
             java.time.OffsetDateTime createdAt,
             java.time.OffsetDateTime updatedAt,
             String createdBy,
-            String updatedBy) {}
+            String updatedBy,
+            String scheduledStartTime,
+            String lastImportedFileSha256,
+            String folderPath,
+            String fileName,
+            int frequencyHours,
+            String startTime,
+            String fileFormat,
+            String fileLastModified,
+            Long fileSize,
+            String importModeCode,
+            String timezone) {}
 
     public record AutomaticImportStatusDto(
             boolean enabled,
@@ -443,7 +475,58 @@ public final class Dtos {
             java.time.OffsetDateTime lastExecutionAt,
             java.time.OffsetDateTime lastSuccessfulImportAt,
             java.time.OffsetDateTime nextExecutionAt,
-            String lastImportMessage) {}
+            String lastImportMessage,
+            boolean configured,
+            String statusCode,
+            String folderPath,
+            String fileName,
+            int frequencyHours,
+            String scheduledStartTime,
+            String startTime,
+            String frequencyLabel,
+            String latestFileName,
+            Long latestFileSize,
+            java.time.OffsetDateTime latestFileModifiedAt,
+            String latestFileSha256,
+            String lastImportStatus,
+            java.time.OffsetDateTime lastAttemptAt,
+            java.time.OffsetDateTime lastSuccessfulImport,
+            String lastError,
+            int recordsRead,
+            int recordsInserted,
+            int recordsUpdated,
+            int recordsSkipped,
+            java.time.OffsetDateTime nextScheduledImport,
+            String importModeCode) {}
+
+    public record SapImportScheduleDto(
+            Long id,
+            String time,
+            boolean enabled,
+            String nextRun) {}
+
+    public record SapImportScheduleRequest(String time, Boolean enabled) {}
+
+    public record SapImportSchedulerDto(
+            Long id,
+            boolean enabled,
+            String importDirectory,
+            String timezone,
+            String folderPath,
+            List<SapImportScheduleDto> schedules,
+            String nextRun) {}
+
+    public record SapImportSchedulerSaveRequest(
+            Boolean enabled,
+            @JsonAlias("folderPath") String importDirectory,
+            String timezone,
+            List<SapImportScheduleRequest> schedules) {
+
+        /** Backwards-compatible constructor used by existing callers. */
+        public SapImportSchedulerSaveRequest(Boolean enabled, List<SapImportScheduleRequest> schedules) {
+            this(enabled, null, null, schedules);
+        }
+    }
 
     public record ImportHistoryDto(
             Long id,
@@ -465,7 +548,20 @@ public final class Dtos {
             String executedBy,
             long executionDuration,
             java.time.OffsetDateTime importedAt,
-            String errorDetails) {}
+            String errorDetails,
+            String fileHash,
+            java.time.OffsetDateTime lastModifiedDate,
+            java.time.OffsetDateTime startedAt,
+            java.time.OffsetDateTime completedAt,
+            int recordsRead,
+            int recordsInserted,
+            int recordsUpdated,
+            int recordsSkipped,
+            String previousFileHash,
+            String newFileHash,
+            boolean fileReplaced,
+            String fileEvent,
+            String eventStatus) {}
 
     // ---------- Multi-level PDF & Live Preview Report DTOs ----------
     public record ReportFilterRequest(
