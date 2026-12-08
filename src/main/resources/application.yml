@@ -1,5 +1,5 @@
 server:
-  port: 8083
+  port: 8080
   servlet:
     context-path: /
     encoding:
@@ -9,18 +9,18 @@ server:
 spring:
   application:
 #    production DB  ----------
-#    name: unichem-inventory
-#  datasource:
-#    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory}
-#    username: ${DB_USER_Inventory:postgres}
-#    password: ${DB_PASSWORD_Inventory:postgres}
+    name: unichem-inventory
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory}
+    username: ${DB_USER_Inventory:postgres}
+    password: ${DB_PASSWORD_Inventory:postgres}
 
 #  ----- below is Local DB ----
-  name: unichem_inventory_test
-  datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory_test}
-    username: postgres
-    password: postgres
+#  name: unichem_inventory_test
+#  datasource:
+#    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory_test}
+#    username: postgres
+#    password: postgres
   jpa:
     hibernate:
       ddl-auto: validate
@@ -35,7 +35,36 @@ spring:
     multipart:
       max-file-size: 100MB
       max-request-size: 100MB
+  mail:
+    host: ${SMTP_HOST:smtp.office365.com}
+    port: ${SMTP_PORT:587}
+    username: ${SMTP_USERNAME:sojal.gupta@unichemlabs.com}
+    password: ${MAIL_PASSWORD:}
+    properties:
+      mail:
+        smtp:
+          auth: true
+          starttls:
+            enable: true
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    exchange: ${RABBITMQ_EXCHANGE:inventory.email.exchange}
+    queue: ${RABBITMQ_QUEUE:inventory.email.queue}
+    routing-key: ${RABBITMQ_ROUTING_KEY:inventory.email.send}
+    listener:
+      simple:
+        retry:
+          enabled: true
+          initial-delay: 3000
+          max-attempts: 3
+          backoff-factor: 2
 app:
+  mail:
+    enabled: true
+    from: ${SMTP_USERNAME:sojal.gupta@unichemlabs.com}
   jwt:
     # 256-bit secret, base64. Override in every real environment: APP_JWT_SECRET
     secret: ${APP_JWT_SECRET:dW5pY2hlbS1pbnZlbnRvcnktZGV2LXNlY3JldC1jaGFuZ2UtbWUtMjU2Yml0cyE=}

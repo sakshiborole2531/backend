@@ -670,7 +670,7 @@ class AutomaticImportTest {
         assertThat(third.status()).isEqualTo("SKIPPED");
         assertThat(third.fileEvent()).isEqualTo("NO_CHANGE");
         assertThat(third.eventStatus()).isEqualTo("NO_CHANGE");
-        assertThat(third.errorMessage()).isEqualTo("NO_CHANGE - Current physical file already imported.");
+        assertThat(third.errorMessage()).isEqualTo("NO_CHANGE - File content/version already imported (same SHA-256 checksum).");
         assertThat(historyStore).hasSize(historyBeforeNoChange);
         assertThat(historyStore.values()).noneMatch(h -> "RUNNING".equals(h.getStatus()));
 
@@ -723,7 +723,7 @@ class AutomaticImportTest {
         assertThat(unchanged.status()).isEqualTo("SKIPPED");
         assertThat(unchanged.fileEvent()).isEqualTo("NO_CHANGE");
         assertThat(unchanged.eventStatus()).isEqualTo("NO_CHANGE");
-        assertThat(unchanged.errorMessage()).isEqualTo("NO_CHANGE - Current physical file already imported.");
+        assertThat(unchanged.errorMessage()).isEqualTo("NO_CHANGE - File content/version already imported (same SHA-256 checksum).");
         assertThat(historyStore).hasSize(historyBeforeNoChange);
 
         // Scenario C: a different workbook is written over the canonical physical file.

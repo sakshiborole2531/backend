@@ -78,7 +78,7 @@ public class AutomaticImportService {
     public static final String EVENT_IMPORT_SUCCESS = "IMPORT_SUCCESS";
     public static final String EVENT_IMPORT_FAILED = "IMPORT_FAILED";
     /** Clear response when the exact physical file in the folder has already been processed. */
-    public static final String MESSAGE_NO_CHANGE = "NO_CHANGE - Current physical file already imported.";
+    public static final String MESSAGE_NO_CHANGE = "NO_CHANGE - File content/version already imported (same SHA-256 checksum).";
     public static final String SKIPPED_SAME_VERSION = MESSAGE_NO_CHANGE;
     public static final String SKIPPED_NO_FILE = "NO NEW FILE → IMPORT SKIPPED";
     private static final int LOCK_TIMEOUT_MINUTES = 30;
@@ -749,8 +749,9 @@ public class AutomaticImportService {
             }
 
             FileSnapshot fileSnap = prepared.snapshot();
-            log.info("Physical file event {} detected: {} | sha256={}",
-                    prepared.fileEvent(), prepared.fileName(), fileSnap.sha256());
+            log.info("SAP import decision | file={} | path={} | size={} | modified={} | sha256={} | previousSha256={} | event={} | decision=NEW",
+                    prepared.fileName(), prepared.filePath().toAbsolutePath(), fileSnap.size(),
+                    fileSnap.modifiedAt(), fileSnap.sha256(), prepared.previousSha256(), prepared.fileEvent());
             Set<String> allowedPlants = resolveImportScope(cfg, importType);
             String sourceLabel = ("AUTOMATIC".equals(importType) ? "Scheduled SAP import ("
                     : "Manual SAP auto-import (") + prepared.fileName() + ")";
@@ -802,8 +803,9 @@ public class AutomaticImportService {
             OffsetDateTime completedAt = OffsetDateTime.now();
             long durationMs = Math.max(1L, System.currentTimeMillis() - startMs);
             String errMsg = ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName();
-            log.error("Automatic import failed | file={} | error={}",
-                    history != null ? history.getFileName() : cfg.getConfiguredFileName(), errMsg);
+            log.error("Automatic import failed | file={} | path={} | error={}",
+                    history != null ? history.getFileName() : cfg.getConfiguredFileName(),
+                    history != null ? history.getFilePath() : cfg.getConfiguredFilePath(), errMsg);
 
             // A failed lock acquisition belongs to another running import. Do not overwrite that
             // run's status, history, or next schedule while it is still in progress.
@@ -927,12 +929,17 @@ public class AutomaticImportService {
                 validateSpreadsheet(canonicalSnap.bytes(), canonicalName);
             }
 
-            boolean canonicalMatchesKnown = canonicalExists && currentKnown
-                    && isSameProcessedFile(cfg, canonicalSnap, canonical);
             boolean incomingDiffers = !incoming.equals(canonical);
             boolean sameContent = canonicalSnap != null
                     && canonicalSnap.sha256().equalsIgnoreCase(incomingSnap.sha256());
+            boolean sameHashAsProcessed = currentKnown
+                    && cfg.getCurrentFileSha256().equalsIgnoreCase(incomingSnap.sha256());
+            boolean physicalIdentityChanged = canonicalExists && isPhysicalIdentityChanged(cfg, canonicalSnap);
 
+            // Decision is based on the actual SHA-256 content hash (not filename).
+            // - same checksum/content as the already-processed current physical file => DUPLICATE / NO_CHANGE
+            // - delete+re-add of the same physical file identity is treated as NEW_FILE (existing lifecycle rule)
+            // - different checksum (or no previously processed file) => NEW/REPLACED version => import
             String event;
             if (!currentKnown) {
                 // First run, or the state was never recorded: this physical file is new.
@@ -940,27 +947,36 @@ public class AutomaticImportService {
             } else if (!canonicalExists) {
                 // The previously processed file was deleted and a new file has now arrived.
                 event = EVENT_NEW_FILE;
-            } else if (isPhysicalIdentityChanged(cfg, canonicalSnap)) {
+            } else if (physicalIdentityChanged) {
                 // New file birth identity (delete + re-create), even when the SHA-256 is identical.
                 event = EVENT_NEW_FILE;
-            } else if (!canonicalMatchesKnown) {
-                // Same physical file was overwritten in place with new content/metadata.
+            } else if (sameHashAsProcessed) {
+                // Exact same file content/checksum was already successfully processed for this physical file.
+                event = EVENT_NO_CHANGE;
+            } else if (canonicalExists && hasText(cfg.getCurrentFileSha256())) {
+                // Same canonical slot but content hash changed (overwritten/replaced) => new version.
                 event = EVENT_REPLACED;
             } else if (incomingDiffers && !sameContent) {
-                // A newer duplicate-download name contains different content.
                 event = EVENT_REPLACED;
             } else {
-                event = EVENT_NO_CHANGE;
+                event = EVENT_NEW_FILE;
             }
 
+            String versionDecision = EVENT_NO_CHANGE.equals(event) ? "DUPLICATE" : "NEW";
+            log.info("SAP file version check | detectedFile={} | absolutePath={} | fileSize={} | lastModified={} | sha256={} | previousSha256={} | decision={} | event={} | sameFilenameDifferentContent={}",
+                    incoming.getFileName(), incoming.toAbsolutePath(), incomingSnap.size(),
+                    incomingSnap.modifiedAt(), incomingSnap.sha256(), previousHash, versionDecision, event,
+                    (!EVENT_NO_CHANGE.equals(event) && hasText(previousHash)));
+
             if (EVENT_NO_CHANGE.equals(event)) {
-                // The canonical file is exactly the physical file that was already processed.
+                // Exact same file content/checksum was already successfully imported.
                 // Ignore/remove an identical duplicate download but never re-import or log a row.
                 if (incomingDiffers) {
                     removeDuplicateSapFiles(folder, canonicalName, canonical);
                 }
                 FileSnapshot current = canonicalSnap != null ? canonicalSnap : incomingSnap;
-                log.info("SAP physical file unchanged | {} | sha256={}", canonicalName, current.sha256());
+                log.info("SAP file duplicate skipped (same content/checksum already imported) | file={} | path={} | size={} | modified={} | sha256={} | previousSha256={}",
+                        canonicalName, canonical.toAbsolutePath(), current.size(), current.modifiedAt(), current.sha256(), previousHash);
                 return new PreparedSapFile(canonical, canonicalName, current, previousHash, false, event);
             }
 
@@ -984,8 +1000,9 @@ public class AutomaticImportService {
 
             FileSnapshot finalSnap = readLatestStableFile(canonical);
             validateSpreadsheet(finalSnap.bytes(), canonicalName);
-            log.info("SAP canonical file ready | {} | event={} | replaced={} | sha256={}",
-                    canonical.getFileName(), event, replaced, finalSnap.sha256());
+            log.info("SAP canonical file ready | file={} | path={} | size={} | modified={} | sha256={} | previousSha256={} | event={} | replaced={} | decision=NEW",
+                    canonical.getFileName(), canonical.toAbsolutePath(), finalSnap.size(), finalSnap.modifiedAt(),
+                    finalSnap.sha256(), previousHash, event, replaced);
             return new PreparedSapFile(canonical, canonicalName, finalSnap, previousHash, replaced, event);
         } catch (IllegalArgumentException e) {
             throw e;
@@ -1048,10 +1065,23 @@ public class AutomaticImportService {
         return hasText(first) ? first : fallback;
     }
 
-    /** The canonical target file for this configuration (always Material_Inventory.xlsx in SAP Integration). */
+    /** The canonical target file for this configuration (prefers actual SAP file extension, supports CSV). */
     private String canonicalSapFileName(AutomaticImportConfiguration cfg, ResolvedPaths paths) {
         String configured = cfg.getConfiguredFileName();
         Path folder = paths.folderPath();
+
+        // Prefer the actual on-disk Material Inventory file (supports MATERIAL_INVENTORY / .csv / .xlsx, case variants).
+        Path actual = null;
+        if (configured != null && !configured.isBlank()) {
+            actual = latestSapCandidate(folder, configured);
+        }
+        if (actual == null) {
+            actual = latestSapCandidate(folder, MATERIAL_INVENTORY_FILE);
+        }
+        if (actual != null) {
+            return stripDuplicateSuffix(actual.getFileName().toString());
+        }
+
         Path standard = folder.resolve(MATERIAL_INVENTORY_FILE).normalize();
         if (Files.isRegularFile(standard)) {
             return MATERIAL_INVENTORY_FILE;
@@ -1067,9 +1097,9 @@ public class AutomaticImportService {
 
     /** Newest eligible file whose normalized base name matches the canonical SAP inventory file. */
     private Path latestSapCandidate(Path folder, String canonicalName) {
-        String canonicalBase = stripDuplicateSuffix(canonicalName).toLowerCase(Locale.ROOT);
+        String canonicalBase = normalizeSapBaseName(canonicalName);
         List<Path> matching = listEligibleFiles(folder).stream()
-                .filter(p -> stripDuplicateSuffix(p.getFileName().toString()).equalsIgnoreCase(canonicalBase))
+                .filter(p -> normalizeSapBaseName(p.getFileName().toString()).equals(canonicalBase))
                 .sorted(Comparator
                         .comparingLong(AutomaticImportService::lastModifiedMillis).reversed()
                         .thenComparingLong(AutomaticImportService::safeFileSize).reversed()
@@ -1080,10 +1110,10 @@ public class AutomaticImportService {
 
     /** Old browser-download duplicates are deleted only after the new canonical file is valid. */
     private void removeDuplicateSapFiles(Path folder, String canonicalName, Path canonical) {
-        String canonicalBase = stripDuplicateSuffix(canonicalName).toLowerCase(Locale.ROOT);
+        String canonicalBase = normalizeSapBaseName(canonicalName);
         for (Path duplicate : listEligibleFiles(folder)) {
             if (duplicate.equals(canonical)) continue;
-            if (!stripDuplicateSuffix(duplicate.getFileName().toString()).equalsIgnoreCase(canonicalBase)) continue;
+            if (!normalizeSapBaseName(duplicate.getFileName().toString()).equals(canonicalBase)) continue;
             try {
                 Files.deleteIfExists(duplicate);
                 log.info("Removed duplicate SAP inventory file: {}", duplicate.getFileName());
@@ -1114,11 +1144,26 @@ public class AutomaticImportService {
     }
 
     /**
-     * Removes Windows/browser duplicate download suffixes — "Material_Inventory (1).xlsx",
-     * "Material_Inventory (2).xlsx", "Material_Inventory_1.xlsx" — so all versions map to one file.
+     * Normalizes a SAP inventory file name so MATERIAL_INVENTORY, MATERIAL_INVENTORY.csv,
+     * Material_Inventory (1).xlsx, and case/duplicate variants map to the same identity.
+     */
+    private static String normalizeSapBaseName(String fileName) {
+        String name = fileName == null ? "" : fileName.trim();
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) {
+            name = name.substring(0, dot);
+        }
+        name = name.replaceAll("(?i)\\s*\\(\\d+\\)\\s*$", "").replaceAll("(?i)[_\\-]\\d+$", "").trim();
+        String normalized = name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
+        normalized = normalized.replaceAll("^_+|_+$", "");
+        return normalized.isBlank() ? "material_inventory" : normalized;
+    }
+
+    /**
+     * Removes Windows/browser duplicate download suffixes so all versions map to one file.
      */
     private static String stripDuplicateSuffix(String fileName) {
-        String name = fileName.trim();
+        String name = fileName == null ? "" : fileName.trim();
         String extension = "";
         int dot = name.lastIndexOf('.');
         if (dot > 0) {
@@ -1140,6 +1185,7 @@ public class AutomaticImportService {
     /** Confirms the staged/new file is a readable workbook before the old file is replaced. */
     private static void validateSpreadsheet(byte[] bytes, String fileName) {
         String lower = fileName.toLowerCase(Locale.ROOT);
+        boolean looksLikeCsv = lower.endsWith(".csv") || looksLikeCsvContent(bytes);
         if (lower.endsWith(".csv")) {
             if (new String(bytes, StandardCharsets.UTF_8).isBlank()) {
                 throw new IllegalArgumentException("Incoming SAP CSV file is empty: " + fileName);
@@ -1162,9 +1208,34 @@ public class AutomaticImportService {
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
-            throw new IllegalArgumentException("Incoming file is not a valid Excel workbook: " + fileName
+            // Extensionless/CSV-named files: allow valid CSV content even if extension is missing/misleading.
+            if (looksLikeCsv) {
+                if (new String(bytes, StandardCharsets.UTF_8).isBlank()) {
+                    throw new IllegalArgumentException("Incoming SAP CSV file is empty: " + fileName);
+                }
+                return;
+            }
+            throw new IllegalArgumentException("Incoming file is not a valid Excel/CSV SAP inventory file: " + fileName
                     + " (" + e.getMessage() + ")", e);
         }
+    }
+
+    private static boolean looksLikeCsvContent(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return false;
+        int sample = Math.min(bytes.length, 512);
+        int printable = 0;
+        int commas = 0;
+        int semis = 0;
+        int tabs = 0;
+        for (int i = 0; i < sample; i++) {
+            byte b = bytes[i];
+            if (b == 0) return false; // binary (likely xlsx/xls)
+            if (b == '\n' || b == '\r' || b == '\t' || (b >= 32 && b < 127)) printable++;
+            if (b == ',') commas++;
+            if (b == ';') semis++;
+            if (b == '\t') tabs++;
+        }
+        return printable >= sample * 0.9 && (commas + semis + tabs) > 0;
     }
 
     public ResolvedPaths validateAndResolvePaths(
@@ -1218,7 +1289,8 @@ public class AutomaticImportService {
         }
 
         String lowerFile = fileNameStr.trim().toLowerCase(Locale.ROOT);
-        boolean validExt = isDynamic || SUPPORTED_EXTENSIONS.stream().anyMatch(lowerFile::endsWith);
+        boolean validExt = isDynamic || SUPPORTED_EXTENSIONS.stream().anyMatch(lowerFile::endsWith)
+                || "material_inventory".equals(normalizeSapBaseName(fileNameStr));
         if (!validExt) {
             throw new IllegalArgumentException("Unsupported file format for '" + fileNameStr
                     + "'. Only .xlsx, .xls and .csv files are supported.");
@@ -1235,7 +1307,9 @@ public class AutomaticImportService {
                 }
                 String expName = explicitFile.getFileName() != null ? explicitFile.getFileName().toString() : "";
                 String expLower = expName.toLowerCase(Locale.ROOT);
-                if (SUPPORTED_EXTENSIONS.stream().noneMatch(expLower::endsWith)) {
+                boolean expValid = SUPPORTED_EXTENSIONS.stream().anyMatch(expLower::endsWith)
+                        || "material_inventory".equals(normalizeSapBaseName(expName));
+                if (!expValid) {
                     throw new IllegalArgumentException("Unsupported file format for '" + expName
                             + "'. Only .xlsx, .xls and .csv files are supported.");
                 }
@@ -1308,8 +1382,12 @@ public class AutomaticImportService {
         String name = path.getFileName().toString();
         String lower = name.toLowerCase(Locale.ROOT);
         if (name.startsWith("~$") || lower.endsWith(".tmp")) return false;
-        if (SUPPORTED_EXTENSIONS.stream().noneMatch(lower::endsWith)) return false;
-        return pattern == null || lower.matches(pattern);
+        boolean supportedExt = SUPPORTED_EXTENSIONS.stream().anyMatch(lower::endsWith);
+        String base = normalizeSapBaseName(name);
+        boolean knownMaterialInventoryName = "material_inventory".equals(base);
+        // Support MATERIAL_INVENTORY (no extension), .csv/.CSV, and configured SAP names with CSV/Excel extension.
+        if (!supportedExt && !knownMaterialInventoryName) return false;
+        return pattern == null || lower.matches(pattern) || (knownMaterialInventoryName && pattern != null);
     }
 
     private static long lastModifiedMillis(Path path) {

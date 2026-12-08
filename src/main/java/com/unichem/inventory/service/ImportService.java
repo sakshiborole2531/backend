@@ -116,12 +116,50 @@ public class ImportService {
     }
 
     private List<Map<String, String>> readStream(InputStream in, byte[] rawBytes, String lowerName) throws Exception {
-        boolean isExcel = lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls") || lowerName.endsWith(".xlsm");
+        boolean excelExt = lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls") || lowerName.endsWith(".xlsm");
+        boolean csvExt = lowerName.endsWith(".csv");
+        boolean looksCsv = looksLikeCsv(rawBytes);
+        boolean excelSig = hasExcelSignature(rawBytes);
+        boolean useCsv = csvExt || (!excelExt && looksCsv) || (excelExt && looksCsv) || (!excelExt && !excelSig && looksCsv);
+        // Extensionless/unknown-name files (e.g. MATERIAL_INVENTORY) are treated as CSV when content is CSV.
+        if (!excelExt && !csvExt) {
+            if (looksCsv) {
+                useCsv = true;
+            } else if (excelSig) {
+                useCsv = false;
+            } else {
+                throw new IllegalArgumentException("Unsupported file format");
+            }
+        }
+
+        String detectedType = useCsv ? "CSV" : "EXCEL";
+        log.info("Detected file: {}", lowerName);
+        log.info("Detected type: {}", detectedType);
+        log.info("Delimiter: {}", useCsv ? "," : "N/A");
+        log.info("File size: {}", rawBytes != null ? rawBytes.length : -1);
+        log.info("SHA-256: {}", rawBytes != null ? sha256Hex(rawBytes) : "N/A");
+        log.info("Import started | file={}", lowerName);
+
         List<List<String>> aoa;
-        if (isExcel) {
-            aoa = readExcel(in, rawBytes, lowerName);
+        if (useCsv) {
+            aoa = readCsv(rawBytes != null ? new ByteArrayInputStream(rawBytes) : in);
         } else {
-            aoa = readCsv(in);
+            if (!excelExt && !excelSig) {
+                throw new IllegalArgumentException("Unsupported file format");
+            }
+            try {
+                aoa = readExcel(in, rawBytes, lowerName);
+            } catch (IllegalArgumentException e) {
+                // If a file was named .xlsx but is actually CSV content, parse as CSV.
+                if (looksCsv) {
+                    log.info("File '{}' has Excel extension/name but CSV content; falling back to CSV parser", lowerName);
+                    aoa = readCsv(rawBytes != null ? new ByteArrayInputStream(rawBytes) : in);
+                } else if (e.getMessage() != null && e.getMessage().toLowerCase(Locale.ROOT).contains("invalid or corrupted excel file")) {
+                    throw new IllegalArgumentException("Unsupported file format");
+                } else {
+                    throw e;
+                }
+            }
         }
         int h = 0;
         for (int i = 0; i < Math.min(10, aoa.size()); i++) {
@@ -297,6 +335,8 @@ public class ImportService {
         String first = text.lines().findFirst().orElse("");
         long tabs = first.chars().filter(ch -> ch == '\t').count(), semis = first.chars().filter(ch -> ch == ';').count(), commas = first.chars().filter(ch -> ch == ',').count();
         char delim = tabs > commas && tabs >= semis ? '\t' : semis > commas ? ';' : ',';
+        log.info("CSV parsing | delimiter='{}' | headerPreview={}", delim == '\t' ? "\\t" : String.valueOf(delim),
+                first.length() > 200 ? first.substring(0, 200) + "..." : first);
         List<List<String>> rows = new ArrayList<>(); List<String> row = new ArrayList<>(); StringBuilder cur = new StringBuilder(); boolean q = false;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -307,7 +347,53 @@ public class ImportService {
             else cur.append(c);
         }
         if (cur.length() > 0 || !row.isEmpty()) { row.add(cur.toString()); rows.add(row); }
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("Invalid CSV file: no rows found");
+        }
         return rows;
+    }
+
+    private static boolean looksLikeCsv(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return false;
+        // XLSX is a ZIP container (PK..); XLS is BIFF OLE; do not mis-detect as CSV.
+        if (hasExcelSignature(bytes)) return false;
+        int sample = Math.min(bytes.length, 1024);
+        int printable = 0;
+        int commas = 0;
+        int semis = 0;
+        int tabs = 0;
+        int lines = 0;
+        for (int i = 0; i < sample; i++) {
+            byte b = bytes[i];
+            if (b == 0) return false;
+            if (b == '\n') lines++;
+            if (b == '\n' || b == '\r' || b == '\t' || (b >= 32 && b < 127)) printable++;
+            if (b == ',') commas++;
+            if (b == ';') semis++;
+            if (b == '\t') tabs++;
+        }
+        boolean delimiterPresent = (commas + semis + tabs) > 0;
+        return printable >= sample * 0.85 && delimiterPresent && (lines >= 0);
+    }
+
+    private static boolean hasExcelSignature(byte[] bytes) {
+        if (bytes == null || bytes.length < 4) return false;
+        // ZIP (xlsx/xlsm)
+        if (bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04) return true;
+        // OLE2 (xls)
+        return bytes[0] == (byte) 0xD0 && bytes[1] == (byte) 0xCF && bytes[2] == (byte) 0x11 && bytes[3] == (byte) 0xE0;
+    }
+
+    private static String sha256Hex(byte[] bytes) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(bytes);
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            return "unavailable";
+        }
     }
 
     // ------------------------------------------------------------------ mapping
