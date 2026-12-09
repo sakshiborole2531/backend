@@ -9,6 +9,8 @@ import com.unichem.inventory.dto.Thresholds;
 import com.unichem.inventory.repo.ActionItemRepository;
 import com.unichem.inventory.repo.AppUserRepository;
 import com.unichem.inventory.repo.InventoryItemRepository;
+import com.unichem.inventory.repo.ResponsibleFunctionRepository;
+import com.unichem.inventory.repo.ResponsiblePersonRepository;
 import com.unichem.inventory.service.*;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -20,6 +22,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -53,6 +56,8 @@ class ActionManagementTest {
     @Mock private ExportService exportService;
     @Mock private AnalyticsService analyticsService;
     @Mock private AppUserRepository userRepo;
+    @Mock private ResponsibleFunctionRepository functionRepo;
+    @Mock private ResponsiblePersonRepository personRepo;
 
     private ActionService actionService;
     private ActionController actionController;
@@ -135,14 +140,23 @@ class ActionManagementTest {
             List<ActionItem> sub = start > list.size() ? Collections.emptyList() : list.subList(start, end);
             return new PageImpl<>(sub, p, list.size());
         });
+        when(actionRepo.findAll(any(Specification.class))).thenAnswer(inv -> new ArrayList<>(actionStore.values()));
+        when(actionRepo.findAll(any(Specification.class), any(Sort.class))).thenAnswer(inv -> new ArrayList<>(actionStore.values()));
         when(actionRepo.count(any(Specification.class))).thenAnswer(inv -> (long) actionStore.size());
 
         // InventoryItemRepository mocks backed by invStore
         when(invRepo.findById(anyLong())).thenAnswer(inv -> Optional.ofNullable(invStore.get(inv.getArgument(0))));
 
-        actionService = new ActionService(actionRepo, invRepo, invService, calcService, settingsService, currentUserService, auditService);
+        // Function & person master data mocks
+        when(functionRepo.count()).thenReturn(2L);
+        when(functionRepo.findById("QC")).thenReturn(Optional.of(new ResponsibleFunction("QC", 1)));
+        when(functionRepo.findById("EHS")).thenReturn(Optional.of(new ResponsibleFunction("EHS", 2)));
+        ResponsiblePerson qcOwner = new ResponsiblePerson(10L, "Dr. Mehta", "QC", "mehta@unichem.com", true, 1);
+        when(personRepo.findById(10L)).thenReturn(Optional.of(qcOwner));
+
+        actionService = new ActionService(actionRepo, invRepo, invService, calcService, settingsService, currentUserService, auditService, functionRepo, personRepo);
         actionController = new ActionController(actionService, exportService, analyticsService);
-        mockMvc = MockMvcBuilders.standaloneSetup(actionController).build();
+        mockMvc = MockMvcBuilders.standaloneSetup(actionController).setControllerAdvice(new ApiExceptionHandler()).build();
     }
 
     private InventoryItem createInventoryItem(Long id, String bu, String plant, String cat, String code, String name, String batch,
@@ -441,5 +455,263 @@ class ActionManagementTest {
                 .andExpect(header().string("Content-Type", "text/csv;charset=UTF-8"))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("Priority,Score,Exception,Material,Code")))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("Naproxen API")));
+    }
+
+    @Test
+    @DisplayName("7. Closed Actions API returns full closed fields and never marks closed actions overdue")
+    void testClosedActionsApi() throws Exception {
+        ActionItem closedAct = new ActionItem();
+        closedAct.setId("ACT-0100");
+        closedAct.setBuCode("API");
+        closedAct.setPlant("GOA-1");
+        closedAct.setCode("RM-901");
+        closedAct.setName("Povidone K30");
+        closedAct.setBatch("BPK30");
+        closedAct.setMatType("Raw Material");
+        closedAct.setDepartment("QC");
+        closedAct.setStockStatus("Blocked");
+        closedAct.setPriority("P1");
+        closedAct.setException("Expired");
+        closedAct.setActionType("Disposal/write-off review");
+        closedAct.setActionPlan("Disposed via EHS protocol");
+        closedAct.setFunctionName("EHS");
+        closedAct.setPerson("Anil Rao");
+        closedAct.setPersonId(10L);
+        closedAct.setTargetDate(LocalDate.now().minusDays(20));
+        closedAct.setClosedDate(LocalDate.now().minusDays(1));
+        closedAct.setClosedBy("System Administrator");
+        closedAct.setClosureRemarks("Destroyed with certificate #882");
+        closedAct.setStage("Closed");
+        closedAct.setStatus("CLOSED");
+        actionStore.put(closedAct.getId(), closedAct);
+
+        mockMvc.perform(get("/api/actions/closed")
+                        .param("bu", "API")
+                        .param("function", "EHS")
+                        .param("due", "All")
+                        .param("page", "0")
+                        .param("size", "25")
+                        .param("sortBy", "closedDate")
+                        .param("sortDirection", "desc"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].actionId").value("ACT-0100"))
+                .andExpect(jsonPath("$.content[0].priority").value("P1"))
+                .andExpect(jsonPath("$.content[0].material").value("Povidone K30"))
+                .andExpect(jsonPath("$.content[0].materialCode").value("RM-901"))
+                .andExpect(jsonPath("$.content[0].batch").value("BPK30"))
+                .andExpect(jsonPath("$.content[0].exception").value("Expired"))
+                .andExpect(jsonPath("$.content[0].actionType").value("Disposal/write-off review"))
+                .andExpect(jsonPath("$.content[0].actionPlan").value("Disposed via EHS protocol"))
+                .andExpect(jsonPath("$.content[0].function").value("EHS"))
+                .andExpect(jsonPath("$.content[0].owner").value("Anil Rao"))
+                .andExpect(jsonPath("$.content[0].closedDate").exists())
+                .andExpect(jsonPath("$.content[0].overdue").value(false))
+                .andExpect(jsonPath("$.content[0].daysOverdue").value(0))
+                .andExpect(jsonPath("$.content[0].stage").value("Closed"))
+                .andExpect(jsonPath("$.content[0].closureRemarks").value("Destroyed with certificate #882"));
+    }
+
+    @Test
+    @DisplayName("8. Action Pipeline API computes Prioritized, Owned, In Action, Closed, Open, Due <=7d, Overdue, Closed MTD")
+    void testActionPipelineApi() throws Exception {
+        ActionItem p = new ActionItem();
+        p.setId("ACT-1"); p.setStage("Prioritized"); p.setStatus("AWAITING_OWNER");
+        p.setTargetDate(LocalDate.now().plusDays(15));
+
+        ActionItem o = new ActionItem();
+        o.setId("ACT-2"); o.setStage("Owned"); o.setStatus("OPEN"); o.setPerson("User A");
+        o.setTargetDate(LocalDate.now().plusDays(5)); // due <=7d
+
+        ActionItem ia = new ActionItem();
+        ia.setId("ACT-3"); ia.setStage("In Action"); ia.setStatus("OPEN"); ia.setPerson("User B");
+        ia.setTargetDate(LocalDate.now().minusDays(20)); // overdue >14d
+
+        ActionItem clThisMonth = new ActionItem();
+        clThisMonth.setId("ACT-4"); clThisMonth.setStage("Closed"); clThisMonth.setStatus("CLOSED");
+        clThisMonth.setClosedDate(LocalDate.now());
+
+        ActionItem clPrevMonth = new ActionItem();
+        clPrevMonth.setId("ACT-5"); clPrevMonth.setStage("Closed"); clPrevMonth.setStatus("CLOSED");
+        clPrevMonth.setClosedDate(LocalDate.now().withDayOfMonth(1).minusDays(5));
+
+        actionStore.put(p.getId(), p);
+        actionStore.put(o.getId(), o);
+        actionStore.put(ia.getId(), ia);
+        actionStore.put(clThisMonth.getId(), clThisMonth);
+        actionStore.put(clPrevMonth.getId(), clPrevMonth);
+
+        mockMvc.perform(get("/api/actions/pipeline"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.prioritized").value(1))
+                .andExpect(jsonPath("$.owned").value(1))
+                .andExpect(jsonPath("$.inAction").value(1))
+                .andExpect(jsonPath("$.closed").value(2))
+                .andExpect(jsonPath("$.open").value(3))
+                .andExpect(jsonPath("$.dueWithin7Days").value(1))
+                .andExpect(jsonPath("$.overdue").value(1))
+                .andExpect(jsonPath("$.closedMTD").value(1));
+    }
+
+    @Test
+    @DisplayName("9. Ownership by Function API groups by function and returns empty list when no actions exist")
+    void testOwnershipByFunctionApi() throws Exception {
+        // Empty dataset -> []
+        mockMvc.perform(get("/api/actions/ownership-by-function"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isArray())
+                .andExpect(jsonPath("$").isEmpty());
+
+        ActionItem qc1 = new ActionItem();
+        qc1.setId("ACT-21"); qc1.setFunctionName("QC"); qc1.setStage("Owned"); qc1.setStatus("OPEN");
+        qc1.setTargetDate(LocalDate.now().minusDays(3)); // overdue
+
+        ActionItem qc2 = new ActionItem();
+        qc2.setId("ACT-22"); qc2.setFunctionName("QC"); qc2.setStage("Closed"); qc2.setStatus("CLOSED");
+        qc2.setClosedDate(LocalDate.now());
+
+        ActionItem ehs1 = new ActionItem();
+        ehs1.setId("ACT-23"); ehs1.setFunctionName("EHS"); ehs1.setStage("In Action"); ehs1.setStatus("OPEN");
+        ehs1.setTargetDate(LocalDate.now().plusDays(10));
+
+        actionStore.put(qc1.getId(), qc1);
+        actionStore.put(qc2.getId(), qc2);
+        actionStore.put(ehs1.getId(), ehs1);
+
+        mockMvc.perform(get("/api/actions/ownership-by-function").param("bu", "API"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].function").value("QC"))
+                .andExpect(jsonPath("$[0].open").value(1))
+                .andExpect(jsonPath("$[0].overdue").value(1))
+                .andExpect(jsonPath("$[0].closed").value(1))
+                .andExpect(jsonPath("$[1].function").value("EHS"))
+                .andExpect(jsonPath("$[1].open").value(1))
+                .andExpect(jsonPath("$[1].overdue").value(0))
+                .andExpect(jsonPath("$[1].closed").value(0));
+    }
+
+    @Test
+    @DisplayName("10. Action Register API supports stage/function/due filters and returns escalation rules (L1 / L2 >14d)")
+    void testActionRegisterAndEscalationRules() throws Exception {
+        ActionItem l2Item = new ActionItem();
+        l2Item.setId("ACT-31"); l2Item.setPriority("P1"); l2Item.setName("Diclofenac"); l2Item.setBatch("BD-1");
+        l2Item.setException("Expired"); l2Item.setActionType("Review"); l2Item.setActionPlan("Dispose");
+        l2Item.setFunctionName("QC"); l2Item.setPerson("Dr. Mehta");
+        l2Item.setTargetDate(LocalDate.now().minusDays(16)); // >14 days overdue -> L2 Plant Head
+        l2Item.setStage("Owned"); l2Item.setStatus("OPEN");
+        actionStore.put(l2Item.getId(), l2Item);
+
+        ActionItem l1Item = new ActionItem();
+        l1Item.setId("ACT-32"); l1Item.setPriority("P2"); l1Item.setName("Lactose"); l1Item.setBatch("BL-2");
+        l1Item.setException("Aged"); l1Item.setActionType("Consume"); l1Item.setActionPlan("Use in batch");
+        l1Item.setFunctionName("QC"); l1Item.setPerson("Dr. Mehta");
+        l1Item.setTargetDate(LocalDate.now().minusDays(5)); // overdue <=14d -> L1 Function Head
+        l1Item.setStage("In Action"); l1Item.setStatus("OPEN");
+        actionStore.put(l1Item.getId(), l1Item);
+
+        mockMvc.perform(get("/api/actions/register")
+                        .param("stage", "OWNED")
+                        .param("function", "QC")
+                        .param("due", "OVERDUE"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].materialBatch").value("Diclofenac / BD-1"))
+                .andExpect(jsonPath("$.content[0].escalationLevel").value("L2 · Plant Head"))
+                .andExpect(jsonPath("$.content[1].escalationLevel").value("L1 · Function Head"));
+    }
+
+    @Test
+    @DisplayName("11. POST /api/actions validates required fields, inventory, function, personId and creates action")
+    void testCreateNewActionWithValidations() throws Exception {
+        InventoryItem item = createInventoryItem(123L, "API", "GOA-1", "Raw Material", "RM-777", "Cefixime", "BC77",
+                50, 0, 0, 100, LocalDate.now().minusDays(200), LocalDate.now().minusDays(10));
+        CalcItem calc = createCalcItem(item, List.of("EXPD"), 95, "P1");
+        when(calcService.calc(eq(item), any())).thenReturn(calc);
+
+        // Valid request
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("inventoryId", 123);
+        req.put("priority", "P1");
+        req.put("exception", "Expired");
+        req.put("actionType", "Review");
+        req.put("actionPlan", "QC review required");
+        req.put("function", "QC");
+        req.put("personId", 10);
+        req.put("targetDate", LocalDate.now().plusDays(5).toString());
+        req.put("escalation", false);
+        req.put("remarks", "Initial review");
+
+        mockMvc.perform(post("/api/actions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.priority").value("P1"))
+                .andExpect(jsonPath("$.function").value("QC"))
+                .andExpect(jsonPath("$.person").value("Dr. Mehta"))
+                .andExpect(jsonPath("$.personId").value(10))
+                .andExpect(jsonPath("$.actionPlan").value("QC review required"))
+                .andExpect(jsonPath("$.stage").value("Owned"));
+
+        // Invalid personId -> 404
+        req.put("personId", 9999);
+        req.put("inventoryId", 123);
+        actionStore.clear();
+        mockMvc.perform(post("/api/actions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req)))
+                .andExpect(status().isNotFound());
+
+        // Invalid function -> 400
+        req.put("personId", 10);
+        req.put("function", "UNKNOWN_FN");
+        mockMvc.perform(post("/api/actions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(req)))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    @DisplayName("12. Close Action API preserves history with closedDate, closedBy, closureRemarks and stage Closed")
+    void testCloseActionPreservesHistory() throws Exception {
+        ActionItem open = new ActionItem();
+        open.setId("ACT-400"); open.setPlant("GOA-1"); open.setFunctionName("QC");
+        open.setStage("In Action"); open.setStatus("OPEN");
+        open.setActionType("Review"); open.setPlan("Verify test report");
+        open.setTargetDate(LocalDate.now().plusDays(3));
+        actionStore.put(open.getId(), open);
+
+        mockMvc.perform(post("/api/actions/ACT-400/close")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"closureRemarks\":\"QC stability verified and closed\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.stage").value("Closed"))
+                .andExpect(jsonPath("$.status").value("CLOSED"))
+                .andExpect(jsonPath("$.closedBy").value("System Administrator"))
+                .andExpect(jsonPath("$.closureRemarks").value("QC stability verified and closed"))
+                .andExpect(jsonPath("$.closedDate").exists());
+
+        assertThat(actionStore.get("ACT-400")).isNotNull();
+    }
+
+    @Test
+    @DisplayName("13. Closed Actions CSV Export generates exact 15 columns for filtered closed actions")
+    void testExportClosedActionsCsv() throws Exception {
+        ActionItem closed = new ActionItem();
+        closed.setId("ACT-500"); closed.setPriority("P1"); closed.setName("Metformin"); closed.setBatch("BM1");
+        closed.setException("Expired"); closed.setActionType("Disposal"); closed.setActionPlan("Dispose");
+        closed.setFunctionName("EHS"); closed.setPerson("Anil Rao");
+        closed.setTargetDate(LocalDate.now().minusDays(2)); closed.setClosedDate(LocalDate.now());
+        closed.setStage("Closed"); closed.setStatus("CLOSED"); closed.setClosureRemarks("Disposed safely");
+        actionStore.put(closed.getId(), closed);
+
+        when(exportService.actionsClosedCsv(any())).thenReturn(
+                ("ID,Priority,Material,Batch,Exception,Action Type,Action Plan,Function,Person,Target Date,Closed Date,Days Left,Escalation,Stage,Closure Remarks\r\n"
+                        + "ACT-500,P1,Metformin,BM1,Expired,Disposal,Dispose,EHS,Anil Rao," + LocalDate.now().minusDays(2) + "," + LocalDate.now() + ",2,,Closed,Disposed safely\r\n")
+                        .getBytes()
+        );
+
+        mockMvc.perform(get("/api/actions/closed/export/csv").param("function", "EHS"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", "text/csv;charset=UTF-8"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("ID,Priority,Material,Batch,Exception,Action Type,Action Plan,Function,Person,Target Date,Closed Date,Days Left,Escalation,Stage,Closure Remarks")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("Disposed safely")));
     }
 }

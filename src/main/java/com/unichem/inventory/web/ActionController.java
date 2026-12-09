@@ -165,6 +165,10 @@ public class ActionController {
             @RequestParam(required = false) String priority,
             @RequestParam(required = false) String owner,
             @RequestParam(required = false) String person,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) String due,
+            @RequestParam(required = false) Long personId,
             @RequestParam(required = false) String q,
             @RequestParam(required = false) String search,
             @RequestParam(required = false) String materialCode,
@@ -178,10 +182,87 @@ public class ActionController {
             @RequestParam(defaultValue = "desc") String sortDirection) {
         ActionFilterRequest req = new ActionFilterRequest(
                 bu, plant, pick(dept, department), pick(cat, category), pick(status, stockStatus),
-                pick(prio, priority), pick(owner, person), "CLOSED", null, null,
+                pick(prio, priority), pick(owner, person), "CLOSED", "CLOSED",
+                pick(function, fn), due, personId, null, null,
                 pick(q, search), pick(materialCode, code), batch, pick(material, name), page, size, sortBy, sortDirection
         );
         return ResponseEntity.ok(actions.findClosedActions(req));
+    }
+
+    /** Retrieve paginated Action Register supporting stage, function, due and global filters. */
+    @GetMapping("/register")
+    @PreAuthorize("hasAuthority('view.actions')")
+    public ResponseEntity<ActionPageDto> register(
+            @RequestParam(required = false) String stage,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) String due,
+            @RequestParam(required = false) Long personId,
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String prio,
+            @RequestParam(required = false) String priority,
+            @RequestParam(required = false) String owner,
+            @RequestParam(required = false) String person,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) String materialCode,
+            @RequestParam(required = false) String code,
+            @RequestParam(required = false) String batch,
+            @RequestParam(required = false) String material,
+            @RequestParam(required = false) String name,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "25") int size,
+            @RequestParam(defaultValue = "targetDate") String sortBy,
+            @RequestParam(defaultValue = "asc") String sortDirection) {
+        ActionFilterRequest req = new ActionFilterRequest(
+                bu, plant, pick(dept, department), pick(cat, category), pick(status, stockStatus),
+                pick(prio, priority), pick(owner, person), null, stage,
+                pick(function, fn), due, personId, null, null,
+                pick(q, search), pick(materialCode, code), batch, pick(material, name), page, size, sortBy, sortDirection
+        );
+        return ResponseEntity.ok(actions.findRegisterActions(req));
+    }
+
+    /** Dynamic Action Pipeline counts respecting active filters. */
+    @GetMapping({"/pipeline", "/pipeline/counts"})
+    @PreAuthorize("hasAnyAuthority('view.actions','view.inventory')")
+    public ResponseEntity<ActionPipelineResponseDto> pipeline(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String prio,
+            @RequestParam(required = false) String priority,
+            @RequestParam(required = false) String owner,
+            @RequestParam(required = false) String person,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) Long personId,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) String materialCode,
+            @RequestParam(required = false) String code,
+            @RequestParam(required = false) String batch,
+            @RequestParam(required = false) String material,
+            @RequestParam(required = false) String name) {
+        ActionFilterRequest req = new ActionFilterRequest(
+                bu, plant, pick(dept, department), pick(cat, category), pick(status, stockStatus),
+                pick(prio, priority), pick(owner, person), null, null,
+                pick(function, fn), null, personId, null, null,
+                pick(q, search), pick(materialCode, code), batch, pick(material, name), 0, 25, "targetDate", "asc"
+        );
+        return ResponseEntity.ok(actions.pipelineCounts(req));
     }
 
     /** Priority-wise exception queue (All, P1, P2, P3) awaiting owner assignment. */
@@ -294,15 +375,39 @@ public class ActionController {
         ));
     }
 
+    /** Group action records by responsible function, respecting active filters. Returns [] if none exist. */
     @GetMapping({"/ownership-by-function", "/by-function"})
     @PreAuthorize("hasAnyAuthority('view.actions','view.inventory')")
-    public ResponseEntity<List<OwnershipByFunctionDto>> ownershipByFunction(
+    public ResponseEntity<List<OwnershipFunctionSummaryDto>> ownershipByFunction(
             @RequestParam(required = false) String bu,
-            @RequestParam(required = false) String plant) {
-        return ResponseEntity.ok(analytics.ownershipActionClosureDashboard(
-                InventoryController.filter(bu, plant, null, null, null, null, null, null, null, null),
-                null
-        ).ownershipByFunction());
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String prio,
+            @RequestParam(required = false) String priority,
+            @RequestParam(required = false) String owner,
+            @RequestParam(required = false) String person,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) Long personId,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) String materialCode,
+            @RequestParam(required = false) String code,
+            @RequestParam(required = false) String batch,
+            @RequestParam(required = false) String material,
+            @RequestParam(required = false) String name) {
+        ActionFilterRequest req = new ActionFilterRequest(
+                bu, plant, pick(dept, department), pick(cat, category), pick(status, stockStatus),
+                pick(prio, priority), pick(owner, person), null, null,
+                pick(function, fn), null, personId, null, null,
+                pick(q, search), pick(materialCode, code), batch, pick(material, name), 0, 25, "targetDate", "asc"
+        );
+        return ResponseEntity.ok(actions.ownershipByFunction(req));
     }
 
     @GetMapping({"/upcoming", "/upcoming-actions"})
@@ -327,6 +432,31 @@ public class ActionController {
     @PostMapping
     @PreAuthorize("hasAuthority('action.create')")
     public Object create(@RequestBody Map<String, Object> body) {
+        // If NewActionRequest format is sent (inventoryId + actionPlan/function/personId/escalation)
+        if (body.containsKey("personId") || body.containsKey("actionPlan") || body.containsKey("function") || body.containsKey("escalation")) {
+            Long invId = body.get("inventoryId") != null ? Long.valueOf(body.get("inventoryId").toString()) : null;
+            Long personId = body.get("personId") != null ? Long.valueOf(body.get("personId").toString()) : null;
+            LocalDate td = parseDate(body.get("targetDate"));
+            Boolean esc = body.get("escalation") != null ? Boolean.valueOf(body.get("escalation").toString()) : Boolean.FALSE;
+            NewActionRequest newReq = new NewActionRequest(
+                    invId,
+                    body.get("priority") != null ? body.get("priority").toString() : null,
+                    body.get("exception") != null ? body.get("exception").toString() : null,
+                    body.get("actionType") != null ? body.get("actionType").toString() : null,
+                    body.get("actionPlan") != null ? body.get("actionPlan").toString() : null,
+                    body.get("plan") != null ? body.get("plan").toString() : null,
+                    body.get("function") != null ? body.get("function").toString() : null,
+                    body.get("functionName") != null ? body.get("functionName").toString() : null,
+                    personId,
+                    body.get("person") != null ? body.get("person").toString() : null,
+                    td,
+                    esc,
+                    body.get("escalationLevel") != null ? body.get("escalationLevel").toString() : null,
+                    body.get("remarks") != null ? body.get("remarks").toString() : null
+            );
+            return actions.createAction(newReq);
+        }
+
         // If AssignOwnerRequest format is sent
         if (body.containsKey("ownerId") || (body.containsKey("owner") && !body.containsKey("actionType"))) {
             Long invId = body.get("inventoryId") != null ? Long.valueOf(body.get("inventoryId").toString())
@@ -439,6 +569,48 @@ public class ActionController {
         return ResponseEntity.ok(actions.toDto(actions.load(id)));
     }
 
+    /** Export filtered closed actions to CSV with required 15 columns. */
+    @GetMapping({"/closed/export/csv", "/register/export/csv"})
+    @PreAuthorize("hasAuthority('export.data')")
+    public ResponseEntity<byte[]> exportClosedCsv(
+            @RequestParam(required = false) String bu,
+            @RequestParam(required = false) String plant,
+            @RequestParam(required = false) String cat,
+            @RequestParam(required = false) String category,
+            @RequestParam(required = false) String dept,
+            @RequestParam(required = false) String department,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String stockStatus,
+            @RequestParam(required = false) String prio,
+            @RequestParam(required = false) String priority,
+            @RequestParam(required = false) String owner,
+            @RequestParam(required = false) String person,
+            @RequestParam(required = false) String stage,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) String due,
+            @RequestParam(required = false) Long personId,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String search,
+            @RequestParam(required = false) String materialCode,
+            @RequestParam(required = false) String code,
+            @RequestParam(required = false) String batch,
+            @RequestParam(required = false) String material,
+            @RequestParam(required = false) String name,
+            @RequestParam(defaultValue = "closedDate") String sortBy,
+            @RequestParam(defaultValue = "desc") String sortDirection) {
+        ActionFilterRequest req = new ActionFilterRequest(
+                bu, plant, pick(dept, department), pick(cat, category), pick(status, stockStatus),
+                pick(prio, priority), pick(owner, person), null, stage,
+                pick(function, fn), due, personId, null, null,
+                pick(q, search), pick(materialCode, code), batch, pick(material, name), 0, 100000, sortBy, sortDirection
+        );
+        List<com.unichem.inventory.domain.ActionItem> list = (stage != null && !stage.isBlank() && !"Closed".equalsIgnoreCase(stage))
+                ? actions.findActionsForExport(req)
+                : actions.findClosedActionsForExport(req);
+        return InventoryController.csv(export.actionsClosedCsv(list), "Unichem_Closed_Actions_" + LocalDate.now() + ".csv");
+    }
+
     /** Export filtered action register to CSV. */
     @GetMapping({"/export/csv", "/csv"})
     @PreAuthorize("hasAuthority('export.data')")
@@ -456,6 +628,11 @@ public class ActionController {
             @RequestParam(required = false) String owner,
             @RequestParam(required = false) String person,
             @RequestParam(required = false) String actionStatus,
+            @RequestParam(required = false) String stage,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) String due,
+            @RequestParam(required = false) Long personId,
             @RequestParam(required = false) String q,
             @RequestParam(required = false) String search,
             @RequestParam(required = false) String materialCode,
@@ -469,7 +646,8 @@ public class ActionController {
             @RequestParam(defaultValue = "asc") String sortDirection) {
         ActionFilterRequest req = new ActionFilterRequest(
                 bu, plant, pick(dept, department), pick(cat, category), pick(status, stockStatus),
-                pick(prio, priority), pick(owner, person), actionStatus, escalationStatus, overdue,
+                pick(prio, priority), pick(owner, person), actionStatus, stage,
+                pick(function, fn), due, personId, escalationStatus, overdue,
                 pick(q, search), pick(materialCode, code), batch, pick(material, name), 0, 100000, sortBy, sortDirection
         );
         List<com.unichem.inventory.domain.ActionItem> list = actions.findActionsForExport(req);
@@ -494,6 +672,11 @@ public class ActionController {
             @RequestParam(required = false) String owner,
             @RequestParam(required = false) String person,
             @RequestParam(required = false) String actionStatus,
+            @RequestParam(required = false) String stage,
+            @RequestParam(required = false) String function,
+            @RequestParam(required = false) String fn,
+            @RequestParam(required = false) String due,
+            @RequestParam(required = false) Long personId,
             @RequestParam(required = false) String q,
             @RequestParam(required = false) String search,
             @RequestParam(required = false) String materialCode,
@@ -507,7 +690,7 @@ public class ActionController {
             @RequestParam(defaultValue = "asc") String sortDirection) {
         if ("csv".equalsIgnoreCase(format)) {
             return exportCsv(bu, plant, cat, category, dept, department, status, stockStatus, prio, priority,
-                    owner, person, actionStatus, q, search, materialCode, code, batch, material, name,
+                    owner, person, actionStatus, stage, function, fn, due, personId, q, search, materialCode, code, batch, material, name,
                     escalationStatus, overdue, sortBy, sortDirection);
         }
         return InventoryController.xlsx(export.actions(), "Unichem_Inventory_Actions_" + LocalDate.now() + ".xlsx");

@@ -92,6 +92,7 @@ public class EmailService {
         if (TYPE_EMAIL_WITH_REPORT.equals(emailType)) {
             String reportKey = str(request.reportKey());
             String format = str(request.reportFormat()).isBlank() ? "PDF" : str(request.reportFormat()).trim().toUpperCase(Locale.ROOT);
+            // Generate/stage report before queue publish. If generation fails, caller gets error and row is not marked SENT.
             byte[] bytes = generateReport(reportKey, format);
             boolean xlsx = "EXCEL".equals(format) || "XLSX".equals(format);
             attachmentName = reportKey + (xlsx ? ".xlsx" : ".pdf");
@@ -136,7 +137,15 @@ public class EmailService {
                 request == null ? null : request.attachments(),
                 saved.getId());
 
-        emailProducer.publish(payload);
+        try {
+            emailProducer.publish(payload);
+        } catch (Exception e) {
+            saved.setStatus(STATUS_FAILED);
+            saved.setErrorMessage("Failed to publish email to queue: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            saved.setUpdatedAt(OffsetDateTime.now());
+            outboxRepository.save(saved);
+            throw e;
+        }
         return saved;
     }
 

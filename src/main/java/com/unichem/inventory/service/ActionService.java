@@ -6,6 +6,13 @@ import com.unichem.inventory.dto.Dtos.*;
 import com.unichem.inventory.dto.Thresholds;
 import com.unichem.inventory.repo.*;
 import com.unichem.inventory.web.NotFoundException;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.CriteriaQuery;
+import jakarta.persistence.criteria.Expression;
+import jakarta.persistence.criteria.Predicate;
+import jakarta.persistence.criteria.Root;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -35,6 +42,8 @@ public class ActionService {
     private final AuditService audit;
     private final ResponsibleFunctionRepository functionRepo;
     private final ResponsiblePersonRepository personRepo;
+    @PersistenceContext
+    private EntityManager em;
 
     public ActionService(
             ActionItemRepository repo,
@@ -75,7 +84,12 @@ public class ActionService {
     }
 
     public static Integer daysLeft(ActionItem a) {
-        return a.getTargetDate() == null ? null : (int) ChronoUnit.DAYS.between(LocalDate.now(), a.getTargetDate());
+        if (a.getTargetDate() == null) return null;
+        if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
+            LocalDate ref = a.getClosedDate() != null ? a.getClosedDate() : LocalDate.now();
+            return (int) ChronoUnit.DAYS.between(ref, a.getTargetDate());
+        }
+        return (int) ChronoUnit.DAYS.between(LocalDate.now(), a.getTargetDate());
     }
 
     /** Overdue → L1 Function Head; overdue more than 14 days → L2 Plant Head. */
@@ -139,6 +153,12 @@ public class ActionService {
             case "status" -> "status";
             case "stage" -> "stage";
             case "owner", "person" -> "person";
+            case "function", "functionname" -> "functionName";
+            case "exception" -> "exception";
+            case "actiontype" -> "actionType";
+            case "actionplan", "plan" -> "plan";
+            case "daysleft", "escalation", "escalationlevel" -> "targetDate";
+            case "closureremarks", "closure" -> "closure";
             case "agedays", "age" -> "ageDays";
             case "shelflifedays", "shelflife", "rsl" -> "shelfLifeDays";
             default -> "targetDate";
@@ -330,11 +350,12 @@ public class ActionService {
         m.put("assignedAt", a.getAssignedAt()); m.put("assignedBy", a.getAssignedBy());
         m.put("escalationStatus", a.getEscalationStatus());
         m.put("daysLeft", daysLeft(a)); m.put("overdue", overdue(a));
-        int daysOd = (a.getTargetDate() != null && a.getTargetDate().isBefore(LocalDate.now()))
+        int daysOd = (overdue(a) && a.getTargetDate() != null)
                 ? (int) ChronoUnit.DAYS.between(a.getTargetDate(), LocalDate.now())
                 : 0;
         m.put("daysOverdue", daysOd);
-        m.put("escalation", a.isEscalated() || (daysLeft(a) != null && daysLeft(a) < 0));
+        m.put("escalation", !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus())
+                && (a.isEscalated() || (daysLeft(a) != null && daysLeft(a) < 0)));
         m.put("escalationLevel", escalation(a));
         m.put("canUpdate", canAct(a, "update")); m.put("canClose", canAct(a, "close"));
         return m;
@@ -343,7 +364,7 @@ public class ActionService {
     public ActionDto toDto(ActionItem a) {
         boolean od = overdue(a);
         Integer dl = daysLeft(a);
-        int daysOd = (a.getTargetDate() != null && a.getTargetDate().isBefore(LocalDate.now()))
+        int daysOd = (od && a.getTargetDate() != null)
                 ? (int) ChronoUnit.DAYS.between(a.getTargetDate(), LocalDate.now())
                 : 0;
         String esc = escalation(a);
@@ -355,7 +376,8 @@ public class ActionService {
         String fn = a.getFunction() != null ? a.getFunction() : (a.getFunctionName() != null ? a.getFunctionName() : "");
         String plan = a.getActionPlan() != null ? a.getActionPlan() : (a.getPlan() != null ? a.getPlan() : "");
         String closureRemarks = a.getClosureRemarks() != null ? a.getClosureRemarks() : (a.getRemarks() != null ? a.getRemarks() : "");
-        Boolean isEsc = a.isEscalated() || (dl != null && dl < 0);
+        Boolean isEsc = !"Closed".equalsIgnoreCase(a.getStage()) && !"CLOSED".equalsIgnoreCase(a.getStatus())
+                && (a.isEscalated() || (dl != null && dl < 0));
 
         return new ActionDto(
                 a.getId(),
@@ -689,8 +711,12 @@ public class ActionService {
         a.setValueAtRaise(BigDecimal.valueOf(Math.round(x.value() * 100) / 100.0));
 
         // Priority calculation
-        String prio = r.priority() != null && !r.priority().isBlank() ? r.priority().trim() : x.prio();
-        a.setPriority(prio != null ? prio : "P3");
+        String prio = r.priority() != null && !r.priority().isBlank() ? r.priority().trim().toUpperCase() : x.prio();
+        if (prio == null || prio.isBlank()) prio = "P3";
+        if (!"P1".equals(prio) && !"P2".equals(prio) && !"P3".equals(prio)) {
+            throw new IllegalArgumentException("Priority must be P1, P2 or P3");
+        }
+        a.setPriority(prio);
         a.setRiskScore(x.score());
         a.setAgeDays(x.age());
         a.setShelfLifeDays(x.rsl());
@@ -715,14 +741,14 @@ public class ActionService {
         a.setTargetDate(r.targetDate());
         a.setRemarks(r.remarks());
 
-        // Stage lifecycle: PRIORITIZED -> OWNED -> IN_ACTION -> CLOSED
-        if (personName != null && a.getTargetDate() != null) {
-            a.setStage("OWNED");
+        // Stage lifecycle: Prioritized -> Owned -> In Action -> Closed
+        if ((personName != null || r.personId() != null) && a.getTargetDate() != null) {
+            a.setStage("Owned");
             a.setStatus("OPEN");
             a.setAssignedAt(OffsetDateTime.now());
             a.setAssignedBy(me.getUsername());
         } else {
-            a.setStage("PRIORITIZED");
+            a.setStage("Prioritized");
             a.setStatus("AWAITING_OWNER");
         }
 
@@ -893,11 +919,102 @@ public class ActionService {
                 q, materialCode, batch, material
         );
 
-        List<ActionItem> allMatches = repo.findAll(baseSpec);
-
         LocalDate today = LocalDate.now();
         LocalDate due7End = today.plusDays(7);
         LocalDate firstOfMonth = today.withDayOfMonth(1);
+
+        if (em != null) {
+            CriteriaBuilder cb = em.getCriteriaBuilder();
+            CriteriaQuery<Object[]> cq = cb.createQuery(Object[].class);
+            Root<ActionItem> root = cq.from(ActionItem.class);
+            Predicate where = baseSpec.toPredicate(root, cq, cb);
+            if (where != null) {
+                cq.where(where);
+            }
+
+            Expression<String> stgUp = cb.upper(root.get("stage"));
+            Expression<String> statUp = cb.upper(root.get("status"));
+            Predicate isClosedPred = cb.or(cb.equal(stgUp, "CLOSED"), cb.equal(statUp, "CLOSED"));
+            Predicate isOpenPred = cb.and(cb.notEqual(stgUp, "CLOSED"), cb.notEqual(statUp, "CLOSED"));
+
+            Predicate isPrioritizedPred = cb.and(
+                    isOpenPred,
+                    cb.or(
+                            cb.equal(stgUp, "PRIORITIZED"),
+                            cb.equal(stgUp, "AWAITING_OWNER"),
+                            cb.equal(statUp, "AWAITING_OWNER"),
+                            cb.and(
+                                    cb.notEqual(stgUp, "OWNED"),
+                                    cb.notEqual(stgUp, "IN_ACTION"),
+                                    cb.notEqual(stgUp, "IN ACTION"),
+                                    cb.isNull(root.get("person")),
+                                    cb.isNull(root.get("personId"))
+                            )
+                    )
+            );
+            Predicate isOwnedPred = cb.and(
+                    isOpenPred,
+                    cb.or(
+                            cb.equal(stgUp, "OWNED"),
+                            cb.and(
+                                    cb.notEqual(stgUp, "PRIORITIZED"),
+                                    cb.notEqual(stgUp, "AWAITING_OWNER"),
+                                    cb.notEqual(stgUp, "IN_ACTION"),
+                                    cb.notEqual(stgUp, "IN ACTION"),
+                                    cb.notEqual(statUp, "AWAITING_OWNER"),
+                                    cb.or(cb.isNotNull(root.get("person")), cb.isNotNull(root.get("personId")))
+                            )
+                    )
+            );
+            Predicate isInActionPred = cb.and(
+                    isOpenPred,
+                    cb.or(cb.equal(stgUp, "IN_ACTION"), cb.equal(stgUp, "IN ACTION"))
+            );
+            Predicate isDue7Pred = cb.and(
+                    isOpenPred,
+                    cb.isNotNull(root.get("targetDate")),
+                    cb.greaterThanOrEqualTo(root.get("targetDate"), today),
+                    cb.lessThanOrEqualTo(root.get("targetDate"), due7End)
+            );
+            Predicate isOverduePred = cb.and(
+                    isOpenPred,
+                    cb.isNotNull(root.get("targetDate")),
+                    cb.lessThan(root.get("targetDate"), today)
+            );
+            Predicate isClosedMtdPred = cb.and(
+                    isClosedPred,
+                    cb.isNotNull(root.get("closedDate")),
+                    cb.greaterThanOrEqualTo(root.get("closedDate"), firstOfMonth),
+                    cb.lessThanOrEqualTo(root.get("closedDate"), today)
+            );
+
+            cq.multiselect(
+                    sumCase(cb, isPrioritizedPred),
+                    sumCase(cb, isOwnedPred),
+                    sumCase(cb, isInActionPred),
+                    sumCase(cb, isClosedPred),
+                    sumCase(cb, isOpenPred),
+                    sumCase(cb, isDue7Pred),
+                    sumCase(cb, isOverduePred),
+                    sumCase(cb, isClosedMtdPred)
+            );
+
+            Object[] row = em.createQuery(cq).getSingleResult();
+            long closedMtdVal = toLong(row[7]);
+            return new ActionPipelineResponseDto(
+                    toLong(row[0]),
+                    toLong(row[1]),
+                    toLong(row[2]),
+                    toLong(row[3]),
+                    toLong(row[4]),
+                    toLong(row[5]),
+                    toLong(row[6]),
+                    closedMtdVal,
+                    closedMtdVal
+            );
+        }
+
+        List<ActionItem> allMatches = repo.findAll(baseSpec);
 
         long prioritized = 0;
         long owned = 0;
@@ -985,13 +1102,56 @@ public class ActionService {
                 q, materialCode, batch, material
         );
 
+        LocalDate today = LocalDate.now();
+
+        if (em != null) {
+            CriteriaBuilder cb = em.getCriteriaBuilder();
+            CriteriaQuery<Object[]> cq = cb.createQuery(Object[].class);
+            Root<ActionItem> root = cq.from(ActionItem.class);
+            Predicate where = spec.toPredicate(root, cq, cb);
+            if (where != null) {
+                cq.where(where);
+            }
+
+            Expression<String> fnExpr = cb.coalesce(root.get("functionName"), "Stores");
+            Expression<String> stgUp = cb.upper(root.get("stage"));
+            Expression<String> statUp = cb.upper(root.get("status"));
+            Predicate isClosedPred = cb.or(cb.equal(stgUp, "CLOSED"), cb.equal(statUp, "CLOSED"));
+            Predicate isOpenPred = cb.and(cb.notEqual(stgUp, "CLOSED"), cb.notEqual(statUp, "CLOSED"));
+            Predicate isOverduePred = cb.and(
+                    isOpenPred,
+                    cb.isNotNull(root.get("targetDate")),
+                    cb.lessThan(root.get("targetDate"), today)
+            );
+
+            cq.multiselect(
+                    fnExpr,
+                    sumCase(cb, isOpenPred),
+                    sumCase(cb, isOverduePred),
+                    sumCase(cb, isClosedPred),
+                    cb.count(root)
+            );
+            cq.groupBy(fnExpr);
+            cq.orderBy(cb.desc(cb.count(root)));
+
+            List<Object[]> rows = em.createQuery(cq).getResultList();
+            if (rows.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<OwnershipFunctionSummaryDto> dbResult = new ArrayList<>(rows.size());
+            for (Object[] r : rows) {
+                String fnLabel = r[0] != null && !String.valueOf(r[0]).isBlank() ? String.valueOf(r[0]).trim() : "Stores";
+                dbResult.add(new OwnershipFunctionSummaryDto(fnLabel, toLong(r[1]), toLong(r[2]), toLong(r[3]), toLong(r[4])));
+            }
+            return dbResult;
+        }
+
         List<ActionItem> matches = repo.findAll(spec);
         if (matches.isEmpty()) {
             return Collections.emptyList();
         }
 
         Map<String, long[]> fnCounts = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        LocalDate today = LocalDate.now();
 
         for (ActionItem a : matches) {
             String fName = a.getFunction() != null && !a.getFunction().isBlank() ? a.getFunction().trim()
@@ -1243,6 +1403,14 @@ public class ActionService {
         );
     }
 
+    private static Expression<Long> sumCase(CriteriaBuilder cb, Predicate cond) {
+        return cb.sum(cb.<Long>selectCase().when(cond, 1L).otherwise(0L));
+    }
+
+    private static long toLong(Object val) {
+        return val instanceof Number n ? n.longValue() : 0L;
+    }
+
     /** Retrieve actions matching filter for export. */
     @Transactional(readOnly = true)
     public List<ActionItem> findActionsForExport(ActionFilterRequest req) {
@@ -1261,6 +1429,10 @@ public class ActionService {
                 req != null ? req.priority() : null,
                 req != null ? req.owner() : null,
                 req != null ? req.status() : null,
+                req != null ? req.stage() : null,
+                req != null ? req.function() : null,
+                req != null ? req.due() : null,
+                req != null ? req.personId() : null,
                 req != null ? req.escalationStatus() : null,
                 req != null ? req.overdue() : null,
                 req != null ? req.q() : null,

@@ -99,10 +99,15 @@ public class ActionSpecification {
                 ));
             }
 
-            // 11. Stage filter (PRIORITIZED, OWNED, IN_ACTION, CLOSED)
+            // 11. Stage filter (PRIORITIZED, OWNED, IN_ACTION, CLOSED, OPEN)
             if (stage != null && !stage.isBlank() && !"All".equalsIgnoreCase(stage)) {
                 String st = stage.trim().toUpperCase();
-                if ("PRIORITIZED".equals(st)) {
+                if ("OPEN".equals(st)) {
+                    predicates.add(cb.and(
+                            cb.notEqual(cb.upper(root.get("status")), "CLOSED"),
+                            cb.notEqual(cb.upper(root.get("stage")), "CLOSED")
+                    ));
+                } else if ("PRIORITIZED".equals(st)) {
                     predicates.add(cb.or(
                             cb.equal(cb.upper(root.get("stage")), "PRIORITIZED"),
                             cb.equal(cb.upper(root.get("stage")), "AWAITING_OWNER"),
@@ -151,11 +156,11 @@ public class ActionSpecification {
                 }
             }
 
-            // 13. Due filter (ALL, DUE_7_DAYS, OVERDUE)
+            // 13. Due filter (ALL, DUE_7_DAYS, OVERDUE, CLOSED_MTD)
             if (due != null && !due.isBlank() && !"All".equalsIgnoreCase(due)) {
                 String d = due.trim().toUpperCase();
                 LocalDate today = LocalDate.now();
-                if ("DUE_7_DAYS".equals(d) || "DUE_7".equals(d) || "7D".equals(d)) {
+                if ("DUE_7_DAYS".equals(d) || "DUE_7".equals(d) || "7D".equals(d) || "DUE7".equals(d) || "DUE7D".equals(d) || "DUE_7D".equals(d)) {
                     predicates.add(cb.and(
                             cb.notEqual(cb.upper(root.get("status")), "CLOSED"),
                             cb.notEqual(cb.upper(root.get("stage")), "CLOSED"),
@@ -169,6 +174,17 @@ public class ActionSpecification {
                             cb.notEqual(cb.upper(root.get("stage")), "CLOSED"),
                             cb.isNotNull(root.get("targetDate")),
                             cb.lessThan(root.get("targetDate"), today)
+                    ));
+                } else if ("CLOSEDMTD".equals(d) || "CLOSED_MTD".equals(d)) {
+                    LocalDate firstOfMonth = today.withDayOfMonth(1);
+                    predicates.add(cb.and(
+                            cb.or(
+                                    cb.equal(cb.upper(root.get("status")), "CLOSED"),
+                                    cb.equal(cb.upper(root.get("stage")), "CLOSED")
+                            ),
+                            cb.isNotNull(root.get("closedDate")),
+                            cb.greaterThanOrEqualTo(root.get("closedDate"), firstOfMonth),
+                            cb.lessThanOrEqualTo(root.get("closedDate"), today)
                     ));
                 }
             }

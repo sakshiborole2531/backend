@@ -18,6 +18,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
 import java.util.*;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.util.stream.Collectors;
 
 /**
@@ -31,6 +33,7 @@ public class ActionEmailService {
     private static final String SETTINGS_KEY = "emailNotificationSettings";
     private static final String ACTION_OPTIONS_KEY = "emailActionOptions";
     private static final String REPORT_OPTIONS_KEY = "emailReportOptions";
+    private static final Logger log = LoggerFactory.getLogger(ActionEmailService.class);
     private static final Pattern EMAIL = Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
     private static final Set<String> TYPES = Set.of("NOTIFICATION_ONLY", "EMAIL_WITH_REPORT");
 
@@ -90,6 +93,11 @@ public class ActionEmailService {
             Map<String, Object> row = new LinkedHashMap<>(a);
             row.putIfAbsent("placeholders", List.of());
             row.putIfAbsent("module", "Application");
+            // Normalize user.created placeholders to the safe, documented set (no password/token/secret).
+            if ("user.created".equalsIgnoreCase(str(row.get("key")))) {
+                row.put("placeholders", List.of("user.name", "user.username", "user.email", "user.id", "date"));
+                row.put("label", str(row.get("label")).isBlank() ? "User Created" : row.get("label"));
+            }
             return row;
         }).toList();
     }
@@ -128,9 +136,9 @@ public class ActionEmailService {
         if (actionKey.isEmpty()) throw new IllegalArgumentException("Trigger/action is required");
 
         String emailType = normalizeType(str(in.get("emailType")));
-        String to = normalizeEmails(in.get("recipientsTo"), "To");
-        String cc = normalizeEmails(in.get("recipientsCc"), "CC");
-        String bcc = normalizeEmails(in.get("recipientsBcc"), "BCC");
+        String to = normalizeEmails(in.get("recipientsTo"), "To", true);
+        String cc = normalizeEmails(in.get("recipientsCc"), "CC", true);
+        String bcc = normalizeEmails(in.get("recipientsBcc"), "BCC", true);
         String subject = str(in.get("subject")).trim();
         String text = str(in.get("body"));
         boolean active = bool(in.get("active"), true);
@@ -198,7 +206,7 @@ public class ActionEmailService {
     @Transactional
     public EmailOutbox sendTest(Map<String, Object> body) {
         Map<String, Object> in = body == null ? Map.of() : body;
-        String to = normalizeEmails(in.get("to"), "Test recipient");
+        String to = normalizeEmails(in.get("to"), "Test recipient", false);
         if (to.isBlank()) throw new IllegalArgumentException("Test recipient is required");
 
         Object rawRule = in.get("config") != null ? in.get("config") : in.get("rule");
@@ -303,6 +311,10 @@ public class ActionEmailService {
     }
 
     private String normalizeEmails(Object value, String field) {
+        return normalizeEmails(value, field, true);
+    }
+
+    private String normalizeEmails(Object value, String field, boolean allowRecipientPlaceholders) {
         List<String> parts = new ArrayList<>();
         if (value instanceof List<?> list) {
             list.forEach(v -> parts.add(str(v)));
@@ -315,6 +327,10 @@ public class ActionEmailService {
             for (String piece : raw.split("[,;\\n]")) {
                 String email = piece.trim();
                 if (email.isEmpty()) continue;
+                if (allowRecipientPlaceholders && isRecipientPlaceholder(email)) {
+                    if (!clean.contains(email)) clean.add(email);
+                    continue;
+                }
                 if (!EMAIL.matcher(email).matches()) throw new IllegalArgumentException("Invalid " + field + " email address: " + email);
                 if (!clean.contains(email)) clean.add(email);
             }
@@ -402,6 +418,158 @@ public class ActionEmailService {
     private static Long longValue(Object o) {
         if (o == null || String.valueOf(o).isBlank()) return null;
         try { return Long.valueOf(String.valueOf(o)); } catch (NumberFormatException e) { return null; }
+    }
+
+    /**
+     * Triggers configured email rules for a business action. Safe context values only (no secrets/passwords/tokens).
+     */
+    @Transactional
+    public void triggerAction(String actionKey, Map<String, String> context) {
+        String key = str(actionKey).trim();
+        if (key.isEmpty()) return;
+        Map<String, Object> cfg = readMap(SETTINGS_KEY);
+        if (!Boolean.TRUE.equals(cfg.get("enabled"))) {
+            log.info("Email notifications disabled; skipping actionKey={}", key);
+            return;
+        }
+
+        List<EmailConfiguration> rules = configurations.findByActionKeyIgnoreCaseOrderByUpdatedAtDescIdDesc(key)
+                .stream().filter(r -> Boolean.TRUE.equals(r.getActive())).toList();
+        if (rules.isEmpty()) {
+            log.info("No active email rule found: actionKey={}", key);
+            return;
+        }
+        log.info("Email rule(s) found: actionKey={}, count={}", key, rules.size());
+
+        Map<String, String> safe = context == null ? Map.of() : new LinkedHashMap<>(context);
+        // Never allow secrets to be templated into outbound emails/history.
+        safe.keySet().removeIf(k -> k != null && k.toLowerCase(Locale.ROOT).contains("password"));
+        safe.keySet().removeIf(k -> k != null && k.toLowerCase(Locale.ROOT).contains("token"));
+        safe.keySet().removeIf(k -> k != null && k.toLowerCase(Locale.ROOT).contains("secret"));
+
+        for (EmailConfiguration rule : rules) {
+            try {
+                String to = resolveRecipients(rule.getRecipientsTo(), safe, "To");
+                String cc = resolveRecipients(rule.getRecipientsCc(), safe, "CC");
+                String bcc = resolveRecipients(rule.getRecipientsBcc(), safe, "BCC");
+                if (to.isBlank()) {
+                    log.warn("Skipping email rule id={} actionKey={} because no To recipient resolved", rule.getId(), key);
+                    continue;
+                }
+                String subject = applyTemplate(rule.getSubject(), safe);
+                String body = applyTemplate(rule.getBody(), safe);
+                String type = normalizeType(rule.getEmailType());
+                String reportName = "EMAIL_WITH_REPORT".equals(type) ? str(rule.getReportName()) : null;
+                String reportFormat = "EMAIL_WITH_REPORT".equals(type) ? str(rule.getReportFormat()) : null;
+
+                EmailRequest emailRequest = new EmailRequest(
+                        to, cc, bcc,
+                        subject.isBlank() ? actionLabel(key) : subject,
+                        body,
+                        key,
+                        safe.getOrDefault("referenceId", safe.getOrDefault("userId", null)),
+                        reportName,
+                        reportFormat,
+                        java.util.List.of(),
+                        null);
+                EmailOutbox queued = emailService.queueEmail(emailRequest, key, key, rule.getActionLabel() != null ? rule.getActionLabel() : actionLabel(key), currentUsernameOrSystem());
+                log.info("Email notification queued: outboxId={}, actionKey={}, userId={}", queued.getId(), key, safe.getOrDefault("userId", ""));
+            } catch (Exception e) {
+                // Record failure as outbox history for visibility; do not leak secrets.
+                log.error("Failed to queue email for actionKey={}, ruleId={}: {}", key, rule.getId(), e.getMessage());
+                try {
+                    EmailOutbox failed = new EmailOutbox();
+                    failed.setAt(OffsetDateTime.now());
+                    failed.setUpdatedAt(OffsetDateTime.now());
+                    failed.setEvent(key);
+                    failed.setActionKey(key);
+                    failed.setActionLabel(rule.getActionLabel() != null ? rule.getActionLabel() : actionLabel(key));
+                    failed.setToAddress(safeTemplateForStorage(rule.getRecipientsTo()));
+                    failed.setCc(safeTemplateForStorage(rule.getRecipientsCc()));
+                    failed.setBcc(safeTemplateForStorage(rule.getRecipientsBcc()));
+                    failed.setNotificationType(normalizeType(rule.getEmailType()));
+                    failed.setSubject(applyTemplate(rule.getSubject(), safe));
+                    failed.setBody(applyTemplate(rule.getBody(), safe));
+                    failed.setStatus("FAILED");
+                    failed.setErrorMessage(e.getMessage() == null ? "Email trigger failed" : e.getMessage());
+                    failed.setByUser(currentUsernameOrSystem());
+                    outbox.save(failed);
+                } catch (Exception ignore) {
+                    // best effort
+                }
+            }
+        }
+    }
+
+    private String resolveRecipients(String raw, Map<String, String> context, String field) {
+        String resolved = applyTemplate(raw, context);
+        if (resolved == null || resolved.isBlank()) return "";
+        List<String> emails = new ArrayList<>();
+        for (String piece : resolved.split("[,;\\n]")) {
+            String email = piece == null ? "" : piece.trim();
+            if (email.isEmpty()) continue;
+            // Unresolved known recipient placeholders mean "no value in this context" (e.g. missing user email).
+            if (isRecipientPlaceholder(email)) continue;
+            if (!EMAIL.matcher(email).matches()) {
+                throw new IllegalArgumentException("Invalid " + field + " email address: " + email);
+            }
+            if (!emails.contains(email)) emails.add(email);
+        }
+        return String.join(", ", emails);
+    }
+
+    private boolean isRecipientPlaceholder(String value) {
+        String v = str(value);
+        return v.equals("${user.email}") || v.equals("{{user.email}}") || v.equals("${userEmail}") || v.equals("{{userEmail}}")
+                || v.equals("${user.name}") || v.equals("{{user.name}}")
+                || v.equals("${user.username}") || v.equals("{{user.username}}")
+                || v.equals("${user.id}") || v.equals("{{user.id}}");
+    }
+
+    private String recipientPlaceholderKey(String value) {
+        String v = str(value);
+        if (v.contains("user.email") || v.contains("userEmail")) return "user.email";
+        if (v.contains("user.name") || v.contains("userName")) return "user.name";
+        if (v.contains("user.username") || v.contains("username")) return "user.username";
+        if (v.contains("user.id") || v.contains("userId")) return "user.id";
+        return "";
+    }
+
+    private String applyTemplate(String template, Map<String, String> context) {
+        if (template == null) return "";
+        String out = template;
+        if (context != null) {
+            for (Map.Entry<String, String> e : context.entrySet()) {
+                String key = e.getKey();
+                if (key == null || key.isBlank()) continue;
+                String value = e.getValue() == null ? "" : e.getValue();
+                out = out.replace("${" + key + "}", value);
+                out = out.replace("{{" + key + "}}", value);
+            }
+        }
+        // Never emit secrets/placeholders for secrets.
+        out = out.replace("${user.password}", "");
+        out = out.replace("{{user.password}}", "");
+        out = out.replace("${password}", "");
+        out = out.replace("{{password}}", "");
+        // Unresolved known safe user placeholders become empty strings.
+        for (String k : List.of("user.name", "user.username", "user.email", "user.id", "userName", "userEmail", "username", "userId", "role", "date", "setPasswordLink", "set_password_link", "passwordSetupLink")) {
+            out = out.replace("${" + k + "}", "");
+            out = out.replace("{{" + k + "}}", "");
+        }
+        return out;
+    }
+
+    private String safeTemplateForStorage(String raw) {
+        if (raw == null) return "";
+        // Store original template only (no secrets should exist in templates).
+        return raw;
+    }
+
+    private static String trimToNull(String v) {
+        if (v == null) return null;
+        String t = v.trim();
+        return t.isEmpty() ? null : t;
     }
 
     private String currentUsernameOrSystem() { return current.username().orElse("system"); }
