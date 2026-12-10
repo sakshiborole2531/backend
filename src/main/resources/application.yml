@@ -1,5 +1,5 @@
 server:
-  port: 8087
+  port: 8080
   servlet:
     context-path: /
     encoding:
@@ -9,18 +9,18 @@ server:
 spring:
   application:
 #    production DB  ----------
-#    name: unichem-inventory
-#  datasource:
-#    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory}
-#    username: ${DB_USER_Inventory:postgres}
-#    password: ${DB_PASSWORD_Inventory:postgres}
+    name: unichem-inventory
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory}
+    username: ${DB_USER_Inventory:postgres}
+    password: ${DB_PASSWORD_Inventory:postgres}
 
 #  ----- below is Local DB ----
-  name: unichem_inventory_test
-  datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory_test}
-    username: postgres
-    password: postgres
+#  name: unichem_inventory_test
+#  datasource:
+#    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory_test}
+#    username: postgres
+#    password: postgres
   jpa:
     hibernate:
       ddl-auto: validate

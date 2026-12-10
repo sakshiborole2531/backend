@@ -154,6 +154,7 @@ public class ImportService {
                 if (looksCsv) {
                     log.info("File '{}' has Excel extension/name but CSV content; falling back to CSV parser", lowerName);
                     aoa = readCsv(rawBytes != null ? new ByteArrayInputStream(rawBytes) : in);
+                    useCsv = true; // ensure CSV-only Material normalization applies
                 } else if (e.getMessage() != null && e.getMessage().toLowerCase(Locale.ROOT).contains("invalid or corrupted excel file")) {
                     throw new IllegalArgumentException("Unsupported file format");
                 } else {
@@ -170,6 +171,14 @@ public class ImportService {
         }
         if (aoa.isEmpty()) return List.of();
         List<String> header = aoa.get(h).stream().map(v -> v == null ? "" : v.trim()).toList();
+        // CSV-only: normalize ONLY the "Material" (Material Number) column by header match.
+        // Remove leading zeros only; keep as String identifier. Do not touch any other column.
+        Set<Integer> materialCols = new HashSet<>();
+        if (useCsv) {
+            for (int c = 0; c < header.size(); c++) {
+                if (isMaterialNumberHeader(header.get(c))) materialCols.add(c);
+            }
+        }
         List<Map<String, String>> rows = new ArrayList<>(Math.max(0, aoa.size() - h - 1));
         for (int i = h + 1; i < aoa.size(); i++) {
             List<String> r = aoa.get(i);
@@ -178,7 +187,11 @@ public class ImportService {
             for (int c = 0; c < header.size(); c++) {
                 String colName = header.get(c);
                 if (!colName.isEmpty()) {
-                    o.put(colName, c < r.size() && r.get(c) != null ? r.get(c) : "");
+                    String val = c < r.size() && r.get(c) != null ? r.get(c) : "";
+                    if (materialCols.contains(c)) {
+                        val = normalizeMaterialNumber(val);
+                    }
+                    o.put(colName, val);
                 }
             }
             rows.add(o);
@@ -443,6 +456,28 @@ public class ImportService {
         return out;
     }
 
+    /**
+     * Material Number is an identifier (keep as String). Remove ONLY leading zeros.
+     * Examples: 000000000011000293 -> 11000293, 000000000011002010 -> 11002010, 0000 -> 0.
+     * Applied ONLY to Material/Material Code/Material Number columns during CSV parsing.
+     */
+    static String normalizeMaterialNumber(String raw) {
+        if (raw == null) return "";
+        String v = raw.trim();
+        if (v.isEmpty()) return "";
+        // String-only: do not parse numerically (Material is an identifier).
+        return v.replaceFirst("^0+(?!$)", "");
+    }
+
+    static boolean isMaterialNumberHeader(String header) {
+        if (header == null || header.isBlank()) return false;
+        String n = Parsing.norm(header);
+        // Match SAP/app Material Number header only (not Batch / Material Description / Material Type / etc.)
+        return n.equals("material") || n.equals("materialcode") || n.equals("materialnumber")
+                || n.equals("materialno") || n.equals("materialid");
+    }
+
+    // ------------------------------------------------------------------ row build
     /** Port of buildRec: validation, master mapping, and non-fatal master warnings. */
     private Built build(Map<String, String> raw, Map<String, Double> sums, MasterLookup.Ctx ctx, int src,
                         Set<String> allowedScope, boolean strictMasterPlant, boolean keepExcludedRows) {
