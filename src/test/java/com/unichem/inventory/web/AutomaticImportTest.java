@@ -1762,15 +1762,15 @@ class AutomaticImportTest {
                 .andExpect(jsonPath("$.upcomingActions.length()").value(3))
                 .andExpect(jsonPath("$.upcomingActions[0].id").value("ACT-1003"))
                 .andExpect(jsonPath("$.upcomingActions[0].escalatedToPlantHead").value(true))
-                .andExpect(jsonPath("$.upcomingActions[0].escalation").value("L2 · Plant Head"))
+                .andExpect(jsonPath("$.upcomingActions[0].escalation").value("L2 \u00B7 Plant Head"))
                 .andExpect(jsonPath("$.upcomingActions[0].status").value("Escalated"))
                 .andExpect(jsonPath("$.upcomingActions[1].id").value("ACT-1002"))
                 .andExpect(jsonPath("$.upcomingActions[1].overdue").value(true))
-                .andExpect(jsonPath("$.upcomingActions[1].escalation").value("L1 · Function Head"))
+                .andExpect(jsonPath("$.upcomingActions[1].escalation").value("L1 \u00B7 Function Head"))
                 .andExpect(jsonPath("$.upcomingActions[1].status").value("Overdue"))
                 .andExpect(jsonPath("$.upcomingActions[2].id").value("ACT-1001"))
                 .andExpect(jsonPath("$.upcomingActions[2].overdue").value(false))
-                .andExpect(jsonPath("$.upcomingActions[2].escalation").value("Due ≤7d"))
+                .andExpect(jsonPath("$.upcomingActions[2].escalation").value("Due \u22647d"))
                 .andExpect(jsonPath("$.upcomingActions[2].status").value("Due <7d"));
 
         // l) Business Unit-wise Comparison API (/api/dashboard/business-unit-comparison & /api/reports/business-unit-comparison) + businessUnitId drill-down

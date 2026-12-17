@@ -614,8 +614,8 @@ class ActionManagementTest {
                         .param("due", "OVERDUE"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content[0].materialBatch").value("Diclofenac / BD-1"))
-                .andExpect(jsonPath("$.content[0].escalationLevel").value("L2 · Plant Head"))
-                .andExpect(jsonPath("$.content[1].escalationLevel").value("L1 · Function Head"));
+                .andExpect(jsonPath("$.content[0].escalationLevel").value("L2 \u00B7 Plant Head"))
+                .andExpect(jsonPath("$.content[1].escalationLevel").value("L1 \u00B7 Function Head"));
     }
 
     @Test

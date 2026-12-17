@@ -64,6 +64,9 @@ public class RabbitMqConfig {
         SimpleRabbitListenerContainerFactory factory = new SimpleRabbitListenerContainerFactory();
         configurer.configure(factory, connectionFactory);
         factory.setMessageConverter(jacksonJsonMessageConverter);
+        // Listener must start automatically with the application so the first email
+        // published after startup is consumed immediately (no lazy/wake-on-second-message).
+        factory.setAutoStartup(true);
         return factory;
     }
 }

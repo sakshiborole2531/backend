@@ -19,9 +19,13 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -30,9 +34,10 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
-/** Ownership → Action → Closure workflow with escalation and own-function authorization. */
+/** Ownership â†’ Action â†’ Closure workflow with escalation and own-function authorization. */
 @Service
 public class ActionService {
+    private static final Logger log = LoggerFactory.getLogger(ActionService.class);
     private final ActionItemRepository repo;
     private final InventoryItemRepository inventory;
     private final InventoryService inv;
@@ -42,6 +47,7 @@ public class ActionService {
     private final AuditService audit;
     private final ResponsibleFunctionRepository functionRepo;
     private final ResponsiblePersonRepository personRepo;
+    private final ActionEmailService actionEmailService;
     @PersistenceContext
     private EntityManager em;
 
@@ -53,7 +59,20 @@ public class ActionService {
             SettingsService settings,
             CurrentUserService current,
             AuditService audit) {
-        this(repo, inventory, inv, calc, settings, current, audit, null, null);
+        this(repo, inventory, inv, calc, settings, current, audit, null, null, null);
+    }
+
+    public ActionService(
+            ActionItemRepository repo,
+            InventoryItemRepository inventory,
+            InventoryService inv,
+            CalcService calc,
+            SettingsService settings,
+            CurrentUserService current,
+            AuditService audit,
+            ResponsibleFunctionRepository functionRepo,
+            ResponsiblePersonRepository personRepo) {
+        this(repo, inventory, inv, calc, settings, current, audit, functionRepo, personRepo, null);
     }
 
     @Autowired
@@ -66,7 +85,8 @@ public class ActionService {
             CurrentUserService current,
             AuditService audit,
             @Autowired(required = false) ResponsibleFunctionRepository functionRepo,
-            @Autowired(required = false) ResponsiblePersonRepository personRepo) {
+            @Autowired(required = false) ResponsiblePersonRepository personRepo,
+            @Autowired(required = false) @org.springframework.context.annotation.Lazy ActionEmailService actionEmailService) {
         this.repo = repo;
         this.inventory = inventory;
         this.inv = inv;
@@ -76,6 +96,7 @@ public class ActionService {
         this.audit = audit;
         this.functionRepo = functionRepo;
         this.personRepo = personRepo;
+        this.actionEmailService = actionEmailService;
     }
 
     public static boolean overdue(ActionItem a) {
@@ -92,15 +113,15 @@ public class ActionService {
         return (int) ChronoUnit.DAYS.between(LocalDate.now(), a.getTargetDate());
     }
 
-    /** Overdue → L1 Function Head; overdue more than 14 days → L2 Plant Head. */
+    /** Overdue â†’ L1 Function Head; overdue more than 14 days â†’ L2 Plant Head. */
     public static String escalation(ActionItem a) {
         if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) return "";
         if (a.getEscalationStatus() != null && !a.getEscalationStatus().isBlank()) return a.getEscalationStatus();
         Integer d = daysLeft(a);
         if (d == null) return "No target date";
-        if (d < -14) return "L2 · Plant Head";
-        if (d < 0) return "L1 · Function Head";
-        if (d <= 7) return "Due ≤7d";
+        if (d < -14) return "L2 \u00B7 Plant Head";
+        if (d < 0) return "L1 \u00B7 Function Head";
+        if (d <= 7) return "Due \u22647d";
         return "On track";
     }
 
@@ -123,7 +144,7 @@ public class ActionService {
         if (f.contains("EXP")) return x.rsl() <= 60
                 ? new String[]{"Priority consumption", "Consume " + x.code() + " batch " + b + " in next production campaign"}
                 : new String[]{"Expiry/retest review", "Initiate " + x.dateType().toLowerCase() + " review for " + x.code() + " batch " + b};
-        if (f.contains("BLK")) return new String[]{"Disposal/write-off review", "Disposition decision on blocked stock — " + (x.blockReason() == null ? "reason to be confirmed" : x.blockReason())};
+        if (f.contains("BLK")) return new String[]{"Disposal/write-off review", "Disposition decision on blocked stock â€” " + (x.blockReason() == null ? "reason to be confirmed" : x.blockReason())};
         if (f.contains("QH")) return new String[]{"Expiry/retest review", "Expedite QC release of " + x.code() + " batch " + b};
         if (f.contains("NM") || f.contains("LL")) return "Engineering".equals(x.dept())
                 ? new String[]{"Engineering consumption planning", "Plan consumption of " + x.name() + " in upcoming maintenance"}
@@ -237,7 +258,9 @@ public class ActionService {
         fill(a, r);
         a.setStatus("Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "Prioritized".equalsIgnoreCase(a.getStage()) ? "AWAITING_OWNER" : "OPEN");
         repo.save(a);
-        audit.log("Action created", a.getId() + " · " + a.getName() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", a.getId(), null);
+        audit.log("Action created", a.getId() + " Â· " + a.getName() + " Â· " + a.getFunctionName() + (a.getPerson() != null ? " â€“ " + a.getPerson() : ""), "action", a.getId(), null);
+        log.info("Action created successfully: {}, actionId={}", a.getId(), a.getId());
+        notifyActionAssignedAfterCommit(a, me);
         return a;
     }
 
@@ -246,12 +269,12 @@ public class ActionService {
         ActionItem a = load(id);
         if (!canAct(a, "update")) throw new AccessDeniedException("You can update only actions owned by your function");
         if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
-            throw new IllegalStateException("Closed actions cannot be edited — reopen first");
+            throw new IllegalStateException("Closed actions cannot be edited â€” reopen first");
         }
         if (r.name() != null && (a.getItemKey() == null || a.getItemKey().isEmpty())) a.setName(r.name());
         fill(a, r);
         a.setStatus("Closed".equalsIgnoreCase(a.getStage()) ? "CLOSED" : "Prioritized".equalsIgnoreCase(a.getStage()) ? "AWAITING_OWNER" : "OPEN");
-        audit.log("Action updated", a.getId() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", id, null);
+        audit.log("Action updated", a.getId() + " Â· " + a.getFunctionName() + (a.getPerson() != null ? " â€“ " + a.getPerson() : ""), "action", id, null);
         return a;
     }
 
@@ -293,9 +316,9 @@ public class ActionService {
         a.setStatus("CLOSED");
         a.setClosedDate(r.closedDate());
         a.setClosedAt(OffsetDateTime.now());
-        a.setClosure(r.outcome() + " — " + r.closure().trim());
+        a.setClosure(r.outcome() + " â€” " + r.closure().trim());
         a.setClosedBy(current.require().getName());
-        audit.log("Action closed", id + " · " + r.outcome(), "action", id, null);
+        audit.log("Action closed", id + " Â· " + r.outcome(), "action", id, null);
         return a;
     }
 
@@ -443,11 +466,171 @@ public class ActionService {
         );
     }
 
+    private void notifyActionAssignedAfterCommit(ActionItem a, AppUser actor) {
+        if (a == null) return;
+        // A successfully created action always triggers Action Assigned (rule permitting),
+        // even when Responsible Person is still null / stage is Prioritized (AWAITING_OWNER):
+        // the configured fixed To/CC/BCC recipients are used in that case. Only a closed
+        // action is not an "assigned" notification.
+        if ("CLOSED".equalsIgnoreCase(str(a.getStatus())) || "Closed".equalsIgnoreCase(str(a.getStage()))) return;
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            final String actionId = str(a.getId());
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        log.info("Action committed; triggering Action Assigned notification: actionId={}", actionId);
+                        notifyActionAssigned(a, actor);
+                    } catch (Exception e) {
+                        log.warn("Action saved but action.assigned email trigger failed after commit for actionId={}: {}", actionId, e.getMessage());
+                    }
+                }
+            });
+            log.info("Action Assigned notification scheduled after commit: actionId={}", a.getId());
+        } else {
+            log.info("Action saved; triggering Action Assigned notification: actionId={}", a.getId());
+            notifyActionAssigned(a, actor);
+        }
+    }
+
+    /**
+     * Action-assigned notification (reuses existing action.assigned rule).
+     * Recipients/subject/body come from the selected rule; Responsible Person email is only
+     * supplied as a template/recipient placeholder when resolved. Signature owner = creator.
+     * Email failure must not fail the already-saved action.
+     */
+    private void notifyActionAssigned(ActionItem a, AppUser actor) {
+        if (actionEmailService == null || a == null) return;
+        try {
+            Map<String, String> ctx = new java.util.LinkedHashMap<>();
+            // Null responsible person must never render as null/undefined/Name in the email.
+            String personDisplay = str(a.getPerson()).isBlank() ? "Not Assigned" : str(a.getPerson());
+            ctx.put("actionId", str(a.getId()));
+            ctx.put("action.id", str(a.getId()));
+            ctx.put("action.actionId", str(a.getId()));
+            ctx.put("action.inventoryId", a.getInventoryId() == null ? "" : String.valueOf(a.getInventoryId()));
+            ctx.put("inventoryId", a.getInventoryId() == null ? "" : String.valueOf(a.getInventoryId()));
+            ctx.put("action.plan", str(a.getPlan()));
+            ctx.put("actionPlan", str(a.getPlan()));
+            ctx.put("actionType", str(a.getActionType()));
+            ctx.put("action.type", str(a.getActionType()));
+            ctx.put("owner", personDisplay);
+            ctx.put("person", personDisplay);
+            ctx.put("responsiblePerson.name", personDisplay);
+            ctx.put("ownerId", str(a.getOwnerId()));
+            ctx.put("functionName", str(a.getFunctionName()));
+            ctx.put("department", str(a.getDepartment()));
+            ctx.put("materialCode", str(a.getCode()));
+            ctx.put("materialName", str(a.getName()));
+            ctx.put("batch", str(a.getBatch()));
+            ctx.put("plant", str(a.getPlant()));
+            ctx.put("targetDate", a.getTargetDate() == null ? "" : a.getTargetDate().toString());
+            ctx.put("targetCompletionDate", a.getTargetDate() == null ? "" : a.getTargetDate().toString());
+            ctx.put("action.material", str(a.getName()));
+            ctx.put("action.materialName", str(a.getName()));
+            ctx.put("material", str(a.getName()));
+            ctx.put("action.materialCode", str(a.getCode()));
+            ctx.put("action.batch", str(a.getBatch()));
+            ctx.put("action.plant", str(a.getPlant()));
+            ctx.put("action.value", a.getValueAtRaise() == null ? "" : a.getValueAtRaise().toPlainString());
+            ctx.put("value", a.getValueAtRaise() == null ? "" : a.getValueAtRaise().toPlainString());
+            ctx.put("action.exception", str(a.getException()));
+            ctx.put("action.description", str(a.getException()));
+            ctx.put("exception", str(a.getException()));
+            ctx.put("action.actionType", str(a.getActionType()));
+            ctx.put("action.priority", str(a.getPriority()));
+            ctx.put("priority", str(a.getPriority()));
+            ctx.put("action.responsibleFunction", str(a.getFunctionName()));
+            ctx.put("action.functionName", str(a.getFunctionName()));
+            ctx.put("action.function", str(a.getFunctionName()));
+            ctx.put("action.responsiblePerson", personDisplay);
+            ctx.put("action.person", personDisplay);
+            ctx.put("responsiblePerson", personDisplay);
+            ctx.put("responsiblePerson.name", personDisplay);
+            ctx.put("action.actionPlan", str(a.getPlan()));
+            ctx.put("action.plan", str(a.getPlan()));
+            ctx.put("action.targetCompletionDate", a.getTargetDate() == null ? "" : a.getTargetDate().toString());
+            ctx.put("action.targetDate", a.getTargetDate() == null ? "" : a.getTargetDate().toString());
+            ctx.put("action.stage", str(a.getStage()));
+            ctx.put("stage", str(a.getStage()));
+            ctx.put("action.stageMessage", stageMessage(a.getStage()));
+            ctx.put("stageMessage", stageMessage(a.getStage()));
+            ctx.put("action.status", str(a.getStatus()));
+            ctx.put("action.remarks", str(a.getRemarks()));
+            ctx.put("remarks", str(a.getRemarks()));
+            ctx.put("action.createdBy", str(a.getCreatedBy()));
+            ctx.put("action.createdDate", a.getCreatedAt() == null ? "" : a.getCreatedAt().toString());
+            ctx.put("action.createdAt", a.getCreatedAt() == null ? "" : a.getCreatedAt().toString());
+            ctx.put("createdAt", a.getCreatedAt() == null ? "" : a.getCreatedAt().toString());
+            ctx.put("createdDate", a.getCreatedAt() == null ? "" : a.getCreatedAt().toString());
+            ctx.put("action.progress", str(a.getRemarks()));
+            ctx.put("progress", str(a.getRemarks()));
+            ctx.put("date", java.time.LocalDate.now().toString());
+
+            String responsibleEmail = resolveResponsiblePersonEmail(a);
+            if (!responsibleEmail.isBlank()) {
+                ctx.put("responsiblePerson.email", responsibleEmail);
+                ctx.put("owner.email", responsibleEmail);
+                ctx.put("recipient.email", responsibleEmail);
+            }
+
+            // Signature owner (sender) context: action creator/current authenticated user.
+            String creatorUsername = str(a.getCreatedBy()).isBlank() ? str(a.getAssignedBy()) : str(a.getCreatedBy());
+            if (creatorUsername.isBlank() && actor != null) creatorUsername = str(actor.getUsername());
+            if (!creatorUsername.isBlank()) {
+                ctx.put("createdBy", creatorUsername);
+                ctx.put("action.createdBy", creatorUsername);
+                ctx.put("assignedBy", str(a.getAssignedBy()));
+            }
+            if (actor != null) {
+                ctx.put("actor.username", str(actor.getUsername()));
+                ctx.put("actor.name", str(actor.getName()));
+                ctx.put("actor.designation", str(actor.getDesignation()));
+                ctx.put("actor.phone", str(actor.getPhone()));
+                ctx.put("actor.email", str(actor.getEmail()));
+                // Keep business-user context separate from signature owner; signature resolver prefers actor/createdBy.
+            }
+
+            log.info("Action created: {}, Action Assigned rule lookup, queueing email: actionId={}, actionKey=action.assigned", a.getId(), a.getId());
+            actionEmailService.triggerAction("action.assigned", ctx);
+        } catch (Exception e) {
+            // Never fail action creation/assignment because of notification issues.
+            org.slf4j.LoggerFactory.getLogger(ActionService.class)
+                    .warn("Action saved but action.assigned email trigger failed for actionId={}: {}", a.getId(), e.getMessage());
+        }
+    }
+
+    /** Human-readable dynamic stage wording for the Action Assigned email (${action.stageMessage}). */
+    private static String stageMessage(String stage) {
+        String s = str(stage);
+        if (s.isBlank()) return "Newly created action";
+        return switch (s.toLowerCase(java.util.Locale.ROOT)) {
+            case "prioritized" -> "Prioritized - awaiting owner assignment";
+            case "owned" -> "Owned - responsible person assigned";
+            case "in action", "in-action", "in_action" -> "In Action - corrective work in progress";
+            case "escalated" -> "Escalated - requires immediate attention";
+            case "closed" -> "Closed - action completed";
+            default -> s + " - action created";
+        };
+    }
+
+    private String resolveResponsiblePersonEmail(ActionItem a) {
+        if (a == null || personRepo == null) return "";
+        String personName = str(a.getPerson());
+        if (personName.isBlank()) return "";
+        return personRepo.findByNameIgnoreCase(personName)
+                .map(ResponsiblePerson::getEmail)
+                .map(ActionService::str)
+                .orElse("");
+    }
+
+    private static String str(Object o) { return o == null ? "" : String.valueOf(o).trim(); }
+
     // =========================================================================
     // Enhanced Action Management Operations
     // =========================================================================
 
-    /** Assign owner to an inventory exception or existing action item (AWAITING_OWNER → OPEN). */
+    /** Assign owner to an inventory exception or existing action item (AWAITING_OWNER â†’ OPEN). */
     @Transactional
     public ActionDto assignOwner(AssignOwnerRequest r) {
         if (r == null) throw new IllegalArgumentException("Assignment request cannot be null");
@@ -540,7 +723,8 @@ public class ActionService {
         a.setAssignedBy(me.getUsername());
 
         repo.save(a);
-        audit.log("Action assigned", a.getId() + " · " + a.getName() + " assigned to " + a.getPerson(), "action", a.getId(), null);
+        audit.log("Action assigned", a.getId() + " Â· " + a.getName() + " assigned to " + a.getPerson(), "action", a.getId(), null);
+        notifyActionAssignedAfterCommit(a, me);
         return toDto(a);
     }
 
@@ -550,7 +734,7 @@ public class ActionService {
         ActionItem a = load(id);
         if (!canAct(a, "update")) throw new AccessDeniedException("You can update only actions owned by your function");
         if ("Closed".equalsIgnoreCase(a.getStage()) || "CLOSED".equalsIgnoreCase(a.getStatus())) {
-            throw new IllegalStateException("Closed actions cannot be edited — reopen first");
+            throw new IllegalStateException("Closed actions cannot be edited â€” reopen first");
         }
 
         if (r != null) {
@@ -594,7 +778,7 @@ public class ActionService {
         }
 
         repo.save(a);
-        audit.log("Action updated", a.getId() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", id, null);
+        audit.log("Action updated", a.getId() + " Â· " + a.getFunctionName() + (a.getPerson() != null ? " â€“ " + a.getPerson() : ""), "action", id, null);
         return toDto(a);
     }
 
@@ -626,12 +810,12 @@ public class ActionService {
 
         String remarks = r != null ? (r.closureRemarks() != null ? r.closureRemarks() : r.closure()) : "Action completed";
         String outcome = (r != null && r.outcome() != null && !r.outcome().isBlank()) ? r.outcome().trim() : "Completed";
-        String fullClosure = (outcome != null && !outcome.isBlank() ? outcome + " — " : "") + (remarks != null ? remarks.trim() : "");
+        String fullClosure = (outcome != null && !outcome.isBlank() ? outcome + " â€” " : "") + (remarks != null ? remarks.trim() : "");
         a.setClosureRemarks(remarks != null ? remarks.trim() : outcome);
         a.setClosure(fullClosure);
 
         repo.save(a);
-        audit.log("Action closed", id + " · " + outcome, "action", id, null);
+        audit.log("Action closed", id + " Â· " + outcome, "action", id, null);
         return toDto(a);
     }
 
@@ -762,7 +946,9 @@ public class ActionService {
         }
 
         repo.save(a);
-        audit.log("Action created", a.getId() + " · " + a.getName() + " · " + a.getFunctionName() + (a.getPerson() != null ? " – " + a.getPerson() : ""), "action", a.getId(), null);
+        audit.log("Action created", a.getId() + " Â· " + a.getName() + " Â· " + a.getFunctionName() + (a.getPerson() != null ? " â€“ " + a.getPerson() : ""), "action", a.getId(), null);
+        log.info("Action created successfully: {}, actionId={}", a.getId(), a.getId());
+        notifyActionAssignedAfterCommit(a, me);
         return toDto(a);
     }
 
@@ -792,7 +978,7 @@ public class ActionService {
         }
 
         repo.save(a);
-        audit.log("Action escalated", id + " · " + esc, "action", id, null);
+        audit.log("Action escalated", id + " Â· " + esc, "action", id, null);
         return toDto(a);
     }
 
@@ -1327,7 +1513,7 @@ public class ActionService {
         String bu = (f == null || InventoryService.Filter.all(f.bu())) ? null : f.bu().trim();
         String plant = (f == null || InventoryService.Filter.all(f.plant())) ? null : f.plant().trim();
 
-        // 1. Unowned inventory exceptions — computed from the shared calculated cache.
+        // 1. Unowned inventory exceptions â€” computed from the shared calculated cache.
         List<CalcItem> calculated = inv.calculated(f);
         Set<String> openKeys = repo.findOpenItemKeys();
         List<CalcItem> unowned = calculated.stream()

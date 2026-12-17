@@ -6,10 +6,12 @@ import com.unichem.inventory.repo.EmailOutboxRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessagePreparator;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 
@@ -17,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -50,9 +53,11 @@ class EmailServiceTest {
 
     @Test
     void queueEmailPersistsQueuedOutboxRowAndPublishesToRabbit() {
-        EmailOutbox saved = outboxRow();
-        saved.setId(7L);
-        when(outboxRepository.save(any(EmailOutbox.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(outboxRepository.saveAndFlush(any(EmailOutbox.class))).thenAnswer(inv -> {
+            EmailOutbox r = inv.getArgument(0);
+            r.setId(7L);
+            return r;
+        });
 
         EmailOutbox result = emailService.queueEmail(
                 new EmailRequest("ops@unichemlabs.com", null, null, "Subject", "Body",
@@ -61,7 +66,57 @@ class EmailServiceTest {
 
         assertThat(result.getStatus()).isEqualTo("QUEUED");
         assertThat(result.getRetryCount()).isZero();
-        verify(emailProducer).publish(any(EmailRequest.class));
+        assertThat(result.getId()).isEqualTo(7L);
+        // Published payload must carry the persisted outbox id for EmailConsumer correlation.
+        ArgumentCaptor<EmailRequest> payloadCap = ArgumentCaptor.forClass(EmailRequest.class);
+        verify(emailProducer).publish(payloadCap.capture());
+        assertThat(payloadCap.getValue().outboxId()).isEqualTo(7L);
+        assertThat(payloadCap.getValue().to()).isEqualTo("ops@unichemlabs.com");
+    }
+
+    @Test
+    void queueEmailRefusesToPublishWithoutPersistedOutboxId() {
+        when(outboxRepository.saveAndFlush(any(EmailOutbox.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThatThrownBy(() -> emailService.queueEmail(
+                new EmailRequest("ops@unichemlabs.com", null, null, "Subject", "Body",
+                        "user.approved", null, null, null, List.of(), null),
+                "user.approved", "user.approved", "User Approved", "admin"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("correlation id");
+        verify(emailProducer, never()).publish(any(EmailRequest.class));
+    }
+
+    @Test
+    void queueEmailDefersPublishUntilAfterCommitWhenTransactionActive() {
+        when(outboxRepository.saveAndFlush(any(EmailOutbox.class))).thenAnswer(inv -> {
+            EmailOutbox r = inv.getArgument(0);
+            r.setId(11L);
+            return r;
+        });
+
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            EmailOutbox result = emailService.queueEmail(
+                    new EmailRequest("ops@unichemlabs.com", null, null, "Subject", "Body",
+                            "action.assigned", "ACT-0020", null, null, List.of(), null),
+                    "action.assigned", "action.assigned", "Action Assigned", "admin");
+
+            assertThat(result.getId()).isEqualTo(11L);
+            assertThat(result.getStatus()).isEqualTo("QUEUED");
+            verify(emailProducer, never()).publish(any(EmailRequest.class));
+
+            TransactionSynchronizationManager.getSynchronizations().forEach(s -> s.afterCommit());
+
+            ArgumentCaptor<EmailRequest> payloadCap = ArgumentCaptor.forClass(EmailRequest.class);
+            verify(emailProducer).publish(payloadCap.capture());
+            assertThat(payloadCap.getValue().outboxId()).isEqualTo(11L);
+            assertThat(payloadCap.getValue().referenceId()).isEqualTo("ACT-0020");
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
     }
 
     @Test
@@ -75,9 +130,11 @@ class EmailServiceTest {
 
     @Test
     void queueEmailWithReportStagesAttachmentAndQueues() {
-        EmailOutbox saved = outboxRow();
-        saved.setId(8L);
-        when(outboxRepository.save(any(EmailOutbox.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(outboxRepository.saveAndFlush(any(EmailOutbox.class))).thenAnswer(inv -> {
+            EmailOutbox r = inv.getArgument(0);
+            r.setId(8L);
+            return r;
+        });
         when(reportService.generatePdf(any())).thenReturn(new byte[] {1, 2, 3});
 
         EmailOutbox result = emailService.queueEmail(
@@ -94,9 +151,11 @@ class EmailServiceTest {
 
     @Test
     void queueEmailWithExcelReportAttachesXlsx() {
-        EmailOutbox saved = outboxRow();
-        saved.setId(9L);
-        when(outboxRepository.save(any(EmailOutbox.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(outboxRepository.saveAndFlush(any(EmailOutbox.class))).thenAnswer(inv -> {
+            EmailOutbox r = inv.getArgument(0);
+            r.setId(9L);
+            return r;
+        });
         when(exportService.inventory(any())).thenReturn(new byte[] {4, 5});
 
         EmailOutbox result = emailService.queueEmail(
