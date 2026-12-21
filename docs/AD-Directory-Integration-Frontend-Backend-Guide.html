@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AD Directory Integration — Frontend &amp; Backend Implementation Guide</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 14px; color: #1f2937; line-height: 1.55; margin: 32px 40px; }
+  h1 { color: #0a2a66; font-size: 22px; margin-bottom: 4px; }
+  h2 { color: #0a2a66; font-size: 17px; margin-top: 28px; border-bottom: 2px solid #0a2a66; padding-bottom: 4px; }
+  h3 { color: #1f2937; font-size: 15px; margin-top: 20px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 16px 0; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background-color: #eef2f7; color: #0a2a66; }
+  code, .mono { font-family: Consolas, 'Courier New', monospace; background-color: #f3f4f6; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { font-family: Consolas, 'Courier New', monospace; background-color: #f8fafc; border: 1px solid #d1d5db; padding: 12px 14px; font-size: 12px; white-space: pre-wrap; word-wrap: break-word; }
+  .note { background-color: #fff7ed; border-left: 4px solid #ea580c; padding: 10px 14px; margin: 12px 0; }
+  .good { background-color: #f0fdf4; border-left: 4px solid #16a34a; padding: 10px 14px; margin: 12px 0; }
+  ol li, ul li { margin-bottom: 6px; }
+  .subtitle { color: #4b5563; margin-top: 0; }
+  .flow { font-family: Consolas, 'Courier New', monospace; background-color: #f8fafc; border: 1px solid #d1d5db; padding: 12px 16px; font-size: 13px; white-space: pre; }
+</style>
+</head>
+<body>
+
+<h1>AD / LDAP Directory Integration — Frontend &amp; Backend Implementation Guide</h1>
+<p class="subtitle">Unichem Inventory Management &middot; Configuration &rarr; Directory Integration &middot; 18 December 2026</p>
+
+<h2>1. Purpose and architecture (logical flow)</h2>
+<p>Administrators configure an Active Directory / LDAP connection once on the backend, test it, and periodically import users from a CSV export generated on a domain-joined machine. <strong>The browser never talks to LDAP and never sees the bind password.</strong> The backend owns all credentials, encryption, parsing, matching and history.</p>
+
+<div class="flow">Angular (Configuration → Directory Integration)
+        │  HTTPS + JWT (masters.edit authority)
+        ▼
+Spring Boot backend  ──►  DirectoryConfiguration (bind password AES-GCM encrypted at rest)
+        │
+        ├── Test Connection ──► LDAP / AD server (bind + Base DN lookup + optional group check)
+        │
+        └── CSV Import ──► parse → match users → create/update app users
+                           └─► directory_sync_history (SHA-256 duplicate detection, counts, audit)</div>
+
+<table>
+  <tr><th style="width:28%">Concern</th><th>Owner</th></tr>
+  <tr><td>LDAP connection, bind credentials, decryption</td><td>Backend only</td></tr>
+  <tr><td>CSV upload transport, file picking, progress/result display</td><td>Frontend</td></tr>
+  <tr><td>User create/update/deactivate decisions</td><td>Backend (existing UserService for creation)</td></tr>
+  <tr><td>Roles</td><td>Existing role codes; imported users get the configured default role, existing roles are never overwritten</td></tr>
+</table>
+
+<h2>2. Backend components</h2>
+<table>
+  <tr><th style="width:34%">Component</th><th>Responsibility</th></tr>
+  <tr><td><code>DirectoryIntegrationController</code></td><td>REST endpoints under <code>/api/configuration/directory</code>; class-level <code>@PreAuthorize("hasAuthority('masters.edit')")</code></td></tr>
+  <tr><td><code>DirectoryIntegrationService</code></td><td>Config save/load, LDAP test, CSV import orchestration, matching, deactivation sweep, history</td></tr>
+  <tr><td><code>DirectoryEncryptionService</code></td><td>AES-GCM encrypt/decrypt of bind password; key from <code>DIRECTORY_ENCRYPTION_KEY</code> env (see §9)</td></tr>
+  <tr><td><code>AdCsvParser</code></td><td>Delimiter-detecting quoted-field CSV parser (same algorithm as the SAP CSV reader)</td></tr>
+  <tr><td><code>DirectoryConfiguration</code> / <code>directory_configuration</code></td><td>Singleton settings row (server, Base DN, group filter, default role, encrypted credential, enabled flags)</td></tr>
+  <tr><td><code>DirectorySyncHistory</code> / <code>directory_sync_history</code></td><td>Every import attempt: file hash/size, trigger, timestamps, counts, status, message, createdBy</td></tr>
+  <tr><td><code>AppUser.adObjectGuid</code></td><td>Stable AD identifier stored on matched users (<code>ad_object_guid</code>, unique partial index)</td></tr>
+  <tr><td>Existing <code>UserService.create()</code></td><td>New-user provisioning (temporary password, audit) &mdash; reused, not duplicated</td></tr>
+  <tr><td>Existing <code>AuditService</code></td><td>Audit entries for config changes, connection tests, imports, deactivations</td></tr>
+  <tr><td>Flyway <code>V34__directory_integration.sql</code></td><td>Creates both tables + <code>ad_object_guid</code> column/index</td></tr>
+</table>
+
+<h2>3. REST API contract</h2>
+<h3>3.1 Get configuration &mdash; <code>GET /api/configuration/directory</code></h3>
+<pre>{
+  "id": 1, "directoryType": "LDAP", "domainOrTenant": "corp.local",
+  "ldapServerEndpoint": "ldap://dc.corp.local:389", "baseDn": "DC=corp,DC=local",
+  "groupFilter": "GxP-App-Users", "defaultRole": "viewer", "authenticationType": "SIMPLE",
+  "bindUsername": "svc-directory", "passwordConfigured": true,
+  "allowRegisteredUsersOnly": false, "enabled": true,
+  "createdAt": "…", "updatedAt": "…", "createdBy": "admin", "updatedBy": "admin"
+}</pre>
+<p>If nothing is configured yet, defaults are returned (<code>directoryType=LDAP</code>, <code>authenticationType=SIMPLE</code>, <code>enabled=false</code>, <code>passwordConfigured=false</code>). The password is <strong>never</strong> returned &mdash; only the boolean flag.</p>
+
+<h3>3.2 Save configuration &mdash; <code>PUT /api/configuration/directory</code></h3>
+<pre>{
+  "directoryType": "LDAP", "domainOrTenant": "corp.local",
+  "ldapServerEndpoint": "ldap://dc.corp.local:389", "baseDn": "DC=corp,DC=local",
+  "groupFilter": "GxP-App-Users", "defaultRole": "viewer", "authenticationType": "SIMPLE",
+  "bindUsername": "svc-directory", "bindPassword": "&lt;secret&gt;",
+  "allowRegisteredUsersOnly": false, "enabled": true
+}</pre>
+<ul>
+  <li><code>bindPassword</code> blank/omitted on update = keep the stored credential. Non-blank = re-encrypt and replace.</li>
+  <li><code>defaultRole</code> must be an existing role code, otherwise HTTP 400.</li>
+  <li>Response is the same masked shape as GET.</li>
+</ul>
+
+<h3>3.3 Test connection &mdash; <code>POST /api/configuration/directory/test-connection</code></h3>
+<pre>{ "success": true,  "message": "Directory connection successful" }
+{ "success": false, "message": "Unable to connect to directory" }</pre>
+<p>Always HTTP 200 with the success flag in the body (except 401/403 for auth). Failure messages are intentionally generic &mdash; no credentials or sensitive server errors are exposed.</p>
+
+<h3>3.4 Import AD CSV &mdash; <code>POST /api/configuration/directory/import</code> (multipart)</h3>
+<ul>
+  <li>Form field <code>file</code> (required, <code>.csv</code> only, max 10 MB, CSV MIME types).</li>
+  <li>Form field <code>deactivateMissing</code> (optional, default <code>false</code>) &mdash; the UI checkbox “Deactivate app users not present in this file”.</li>
+</ul>
+<pre>{
+  "status": "IMPORTED", "fileName": "AD_Users.csv", "totalRecords": 250,
+  "created": 20, "updated": 210, "skipped": 15, "deactivated": 5, "failed": 0,
+  "message": "AD users imported successfully"
+}
+{ "status": "SKIPPED", "message": "File version already imported", … }   // identical SHA-256 already imported
+{ "status": "FAILED",  "failed": 1, "message": "…" }                      // structural CSV/header failure</pre>
+<p>Validation failures (empty file, wrong extension/size/MIME) return HTTP 400 with the standard error body.</p>
+
+<h3>3.5 Sync history &mdash; <code>GET /api/configuration/directory/sync-history</code></h3>
+<p>Array (latest 100) of: <code>id, fileName, fileHash, fileSize, trigger, startedAt, completedAt, totalRecords, createdCount, updatedCount, skippedCount, deactivatedCount, failedCount, status (PROCESSING/IMPORTED/FAILED/SKIPPED), message, createdBy</code>.</p>
+
+<h2>4. Backend logic in detail</h2>
+
+<h3>4.1 Configuration save</h3>
+<ol>
+  <li>Validate directory type and default role (must exist).</li>
+  <li>Load the singleton row (create on first save); stamp created/updated audit fields.</li>
+  <li>Encrypt a newly supplied bind password (AES-GCM, random IV per value) &mdash; plaintext is never stored or logged.</li>
+  <li>Save, audit-log the change (type/endpoint/role/enabled only), return masked response.</li>
+</ol>
+
+<h3>4.2 LDAP connection test</h3>
+<ol>
+  <li>Load saved configuration; fail generically if endpoint/Base DN missing.</li>
+  <li>Connect with 5-second connect/read timeouts; prepend <code>ldap://</code> if the endpoint has no scheme.</li>
+  <li>Bind with configured principal + decrypted password (anonymous if no bind user).</li>
+  <li>Look up the Base DN (proves it exists); if a group filter is set, search for a group with that <code>cn</code> (escaped filter).</li>
+  <li>Audit + log the outcome without credentials; return generic success/failure JSON.</li>
+</ol>
+
+<h3>4.3 CSV import &mdash; step by step</h3>
+<ol>
+  <li><strong>Validate file:</strong> presence, <code>.csv</code> extension (case-insensitive), ≤ 10 MB, allowed MIME; filename sanitized to basename (no paths are ever used; file is processed in memory).</li>
+  <li><strong>Hash:</strong> SHA-256 of the bytes. If that hash already has an <code>IMPORTED</code> history row &rarr; write a <code>SKIPPED</code> history row and return “File version already imported”.</li>
+  <li><strong>Parse:</strong> delimiter auto-detect (comma/semicolon/tab), quoted fields, BOM stripped. Header names normalized (case/spacing-insensitive) and mapped via aliases (&sect;6).</li>
+  <li><strong>Header gate:</strong> at least one stable-ID column (GUID/UPN/SamAccountName/Email) must exist, otherwise the import is recorded <code>FAILED</code>.</li>
+  <li><strong>Per row</strong> (row errors are counted, never abort the whole import):
+    <ul>
+      <li>Require a stable identifier; record all of GUID/UPN/Sam/Email into the imported-keys set (used by the deactivation sweep).</li>
+      <li><strong>Group filter:</strong> if configured, the row&rsquo;s <code>MemberOf</code> must contain that group (<code>CN=&lt;filter&gt;</code> or exact token), else <code>skipped++</code>.</li>
+      <li><strong>Match existing user:</strong> by <code>adObjectGuid</code> &rarr; UPN (username-or-email lookup) &rarr; SamAccountName → email. Never by display name.</li>
+      <li><strong>Allow registered users only:</strong> if enabled, rows with no existing <em>active</em> application user are <code>skipped</code> (never created/activated).</li>
+      <li><strong>Create</strong> (no match): via existing <code>UserService.create()</code> with display name, SamAccountName-based username, email, Title→designation, Department, configured default role, full-org scope (adjustable afterwards), active = CSV Enabled. The generated temporary password is discarded &mdash; never logged or returned. Stored <code>adObjectGuid</code> when present. <code>created++</code>.</li>
+      <li><strong>Update</strong> (match): refresh name/email/title/department/GUID and active flag (only when the CSV provides Enabled/UserAccountControl). <strong>Role is never overwritten.</strong> Last-active-admin protection applies. <code>updated++</code>.</li>
+    </ul></li>
+  <li><strong>Deactivation sweep</strong> (only if <code>deactivateMissing=true</code>): previously AD-synced users (<code>adObjectGuid</code> present) whose identifiers are absent from the file are deactivated &mdash; excluding ADMIN role, <code>admin</code>/<code>system</code> accounts, and the importing user. Users are deactivated, never deleted. Each is audit-logged.</li>
+  <li><strong>Finalize:</strong> history row completed with counts and status (<code>IMPORTED</code>, or <code>FAILED</code> only if every row failed); summary audit + INFO logs (<code>AD import completed: total=…, created=…, updated=…, skipped=…, deactivated=…, failed=…</code>).</li>
+</ol>
+
+<h2>5. Frontend implementation guide (Angular)</h2>
+<p>Build one screen under <strong>Configuration &rarr; Directory Integration</strong>. Only users with the <code>masters.edit</code> authority can use it (server enforces this; hide/disable the menu entry for others as usual).</p>
+
+<h3>5.1 Screen layout (mirrors the reference UI)</h3>
+<table>
+  <tr><th style="width:32%">UI element</th><th>Bound to / behaviour</th></tr>
+  <tr><td>Directory type (select)</td><td><code>directoryType</code> &mdash; LDAP (stored verbatim, upper-cased)</td></tr>
+  <tr><td>Domain / Tenant</td><td><code>domainOrTenant</code></td></tr>
+  <tr><td>LDAP Server Endpoint</td><td><code>ldapServerEndpoint</code> (e.g. <code>ldap://dc.corp.local:389</code>)</td></tr>
+  <tr><td>Base DN</td><td><code>baseDn</code> (e.g. <code>DC=corp,DC=local</code>)</td></tr>
+  <tr><td>Group filter</td><td><code>groupFilter</code> (e.g. <code>GxP-App-Users</code>; blank = import everyone)</td></tr>
+  <tr><td>Default role for imported users (select)</td><td><code>defaultRole</code> &mdash; populate options from the existing roles API</td></tr>
+  <tr><td>Authentication type</td><td><code>authenticationType</code> (SIMPLE default)</td></tr>
+  <tr><td>Bind username / Bind password (password input)</td><td><code>bindUsername</code> / <code>bindPassword</code> (write-only). On load, if <code>passwordConfigured=true</code> show a “password is saved” hint and leave the field blank; blank on save = keep existing.</td></tr>
+  <tr><td>Allow registered users only (checkbox)</td><td><code>allowRegisteredUsersOnly</code></td></tr>
+  <tr><td>Enabled (toggle)</td><td><code>enabled</code></td></tr>
+  <tr><td>Save button</td><td><code>PUT /api/configuration/directory</code>, then reload masked config</td></tr>
+  <tr><td>Test Connection button</td><td><code>POST …/test-connection</code> &rarr; success/error toast from <code>message</code></td></tr>
+  <tr><td>AD CSV export file picker</td><td>accept <code>.csv</code> only; validate extension/size (&le;10 MB) client-side too</td></tr>
+  <tr><td>“Deactivate app users not present in this file” (checkbox)</td><td><code>deactivateMissing</code> form field (default unchecked)</td></tr>
+  <tr><td>Import button</td><td><code>POST …/import</code> multipart; show spinner, then result counts + message; refresh history table</td></tr>
+  <tr><td>Sync history table</td><td><code>GET …/sync-history</code>: file, started/completed, status chip, total/created/updated/skipped/deactivated/failed, message, by</td></tr>
+</table>
+
+<h3>5.2 Frontend service (illustrative Angular HttpClient)</h3>
+<pre>export interface DirectoryConfigResponse { /* §3.1 fields; passwordConfigured: boolean */ }
+
+export class DirectoryIntegrationService {
+  private api = '/api/configuration/directory';
+  constructor(private http: HttpClient) {}
+
+  getConfig()        { return this.http.get&lt;DirectoryConfigResponse&gt;(this.api); }
+  saveConfig(body)   { return this.http.put&lt;DirectoryConfigResponse&gt;(this.api, body); }
+  testConnection()   { return this.http.post&lt;{success:boolean; message:string}&gt;(this.api + '/test-connection', {}); }
+  importCsv(file: File, deactivateMissing: boolean) {
+    const form = new FormData();
+    form.append('file', file);
+    form.append('deactivateMissing', String(deactivateMissing));
+    return this.http.post&lt;DirectoryImportResponse&gt;(this.api + '/import', form);
+  }
+  getHistory()       { return this.http.get&lt;DirectorySyncHistoryResponse[]&gt;(this.api + '/sync-history'); }
+}</pre>
+
+<h3>5.3 Interaction rules for the UI</h3>
+<ul>
+  <li><strong>Never display a password.</strong> The API never sends one; the input is always blank on load with a “saved” indicator when <code>passwordConfigured</code> is true.</li>
+  <li><strong>Save before Test/Import:</strong> Test Connection and Import must use the <em>saved</em> configuration &mdash; prompt/auto-save on blur or require Save first. Show the returned success/message verbatim.</li>
+  <li><strong>Import UX:</strong> confirm dialog when <code>deactivateMissing</code> is checked (it deactivates synced users missing from the file); disable the button while uploading; after completion show all six counts and refresh history + user list.</li>
+  <li><strong>Duplicate file:</strong> display “File version already imported” as an info message, not an error.</li>
+  <li><strong>Errors:</strong> 400 responses carry <code>{ title/detail or message }</code> from the standard backend error body &mdash; show that text; 403 means the user lacks <code>masters.edit</code>.</li>
+</ul>
+
+<h2>6. Expected CSV format</h2>
+<p>Export from a domain-joined machine (e.g. PowerShell <code>Get-ADUser -Filter * -Properties DisplayName,GivenName,Surname,EmailAddress,Enabled,Department,Title,MemberOf,ObjectGUID | Export-Csv AD_Users.csv -NoTypeInformation</code>), then upload. Header matching is case/spacing-insensitive with these aliases:</p>
+<table>
+  <tr><th style="width:24%">Logical field</th><th>Accepted headers (any of)</th></tr>
+  <tr><td>Stable ID (preferred)</td><td><code>ObjectGUID</code>, <code>ObjectId</code>, <code>guid</code></td></tr>
+  <tr><td>UserPrincipalName</td><td><code>UserPrincipalName</code>, <code>UPN</code></td></tr>
+  <tr><td>SamAccountName</td><td><code>SamAccountName</code>, <code>username</code></td></tr>
+  <tr><td>DisplayName</td><td><code>DisplayName</code>, <code>Name</code>, <code>CN</code></td></tr>
+  <tr><td>GivenName / Surname</td><td><code>GivenName</code> / <code>Surname</code>, <code>sn</code></td></tr>
+  <tr><td>Email</td><td><code>Email</code>, <code>Mail</code>, <code>EmailAddress</code></td></tr>
+  <tr><td>Enabled</td><td><code>Enabled</code> (true/false/1/0/yes/no) or <code>UserAccountControl</code> (bit 2 = disabled)</td></tr>
+  <tr><td>Department / Title</td><td><code>Department</code> / <code>Title</code>, <code>JobTitle</code></td></tr>
+  <tr><td>DistinguishedName</td><td><code>DistinguishedName</code>, <code>DN</code></td></tr>
+  <tr><td>MemberOf</td><td><code>MemberOf</code> (&ldquo;;&rdquo;-separated DNs, e.g. <code>CN=GxP-App-Users,OU=Groups,DC=corp,DC=local</code>)</td></tr>
+</table>
+<pre>ObjectGUID,UserPrincipalName,SamAccountName,DisplayName,GivenName,Surname,Email,Enabled,Department,Title,DistinguishedName,MemberOf
+9F1C…,john.doe@corp.local,john.doe,John Doe,John,Doe,john.doe@corp.local,true,Stores,Manager,"CN=John Doe,OU=Users,DC=corp,DC=local","CN=GxP-App-Users,OU=Groups,DC=corp,DC=local"</pre>
+
+<h2>7. Security model</h2>
+<ul>
+  <li>All endpoints require JWT auth + <code>masters.edit</code> (existing Spring Security; no new auth mechanism).</li>
+  <li>Bind password: AES-GCM encrypted at rest; never returned by any API; never logged. Wrong-key/tamper decrypt fails closed.</li>
+  <li>Uploads: extension + MIME + 10 MB size validation; processed in memory; filename reduced to basename; no server paths accepted.</li>
+  <li>LDAP test errors are generic (no credentials, no raw LDAP errors to the browser).</li>
+  <li>Audit log captures config changes, connection tests, imports and deactivations (who/when/what).</li>
+</ul>
+
+<h2>8. Configuration/deployment checklist</h2>
+<ol>
+  <li>Migrations: Flyway <code>V34__directory_integration.sql</code> creates both tables + <code>app_user.ad_object_guid</code> on startup.</li>
+  <li>Set env <code>DIRECTORY_ENCRYPTION_KEY</code> (base64 32-byte key or passphrase) in production. Without it the app derives the key from the JWT secret and logs a warning.</li>
+  <li>Run exactly <strong>one</strong> backend instance against the database/email queue (competing instances cause inconsistent processing).</li>
+  <li>Ensure a usable default role exists (e.g. <code>viewer</code>) or select one in the UI.</li>
+</ol>
+
+<h2>9. End-to-end test procedure</h2>
+<ol>
+  <li>Restart backend; open Configuration &rarr; Directory Integration (masters.edit user).</li>
+  <li>Fill LDAP settings + bind credentials + default role + group filter; <strong>Save</strong>; reload &mdash; password field blank with “configured” indicator.</li>
+  <li><strong>Test Connection</strong> against a reachable DC &rarr; “Directory connection successful”. (Wrong password in a scratch config should return the generic failure.)</li>
+  <li>Prepare a small CSV (2–3 users, one in the configured group, one outside it).</li>
+  <li><strong>Import</strong> &rarr; expect created/skipped counts matching the group filter; verify users in User Management (default role applied, AD GUID stored).</li>
+  <li>Re-import the <strong>identical</strong> file &rarr; expect <code>SKIPPED / File version already imported</code>.</li>
+  <li>Edit one user&rsquo;s title/department in AD, export again (different hash), import &rarr; expect <code>updated</code>, role unchanged.</li>
+  <li>Remove one previously-synced user from the CSV, import with <em>Deactivate users not present</em> checked &rarr; expect that user inactive, admin/system users untouched.</li>
+  <li>Confirm Sync History shows every attempt with counts/status, and Audit Log shows the configuration/import entries.</li>
+</ol>
+
+<h2>10. Troubleshooting</h2>
+<table>
+  <tr><th style="width:35%">Symptom</th><th>Check</th></tr>
+  <tr><td>403 on every Directory call</td><td>User lacks <code>masters.edit</code> authority (role/grant in User Management).</td></tr>
+  <tr><td>Test Connection always fails</td><td>Endpoint reachability/port 389 (or 636 for LDAPS), Base DN exists, bind user can authenticate; check backend log <code>Directory connection test failed … errorType=…</code>.</td></tr>
+  <tr><td>Import returns FAILED “Missing required CSV headers”</td><td>Include at least ObjectGUID/ObjectId, UserPrincipalName, SamAccountName or Email as a header.</td></tr>
+  <tr><td>Everyone skipped</td><td>Group filter set but MemberOf column missing/empty, or “Allow registered users only” with no pre-existing active app accounts.</td></tr>
+  <tr><td>Same file re-imports instead of SKIPPED</td><td>File content changed (even whitespace) = new SHA-256 = legitimately a new import. Check <code>fileHash</code> in history.</td></tr>
+  <tr><td>Imported user cannot see any plant data</td><td>Imported users are provisioned with full-org scope by default role scope &mdash; adjust Scope in User Management per user/role policy.</td></tr>
+</table>
+
+<div class="note"><strong>Scope note:</strong> this feature imports/synchronizes users from an AD CSV export. It does not add AD single-sign-on login &mdash; application login remains the existing JWT mechanism. Imported users receive the standard temporary-password provisioning of User Management.</div>
+
+</body>
+</html>

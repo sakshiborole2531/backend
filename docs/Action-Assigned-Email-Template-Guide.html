@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Action Assigned Email &mdash; Template Guide</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 14px; color: #1f2937; line-height: 1.55; margin: 32px 40px; }
+  h1 { color: #0a2a66; font-size: 22px; margin-bottom: 4px; }
+  h2 { color: #0a2a66; font-size: 17px; margin-top: 28px; border-bottom: 2px solid #0a2a66; padding-bottom: 4px; }
+  h3 { color: #1f2937; font-size: 15px; margin-top: 20px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 16px 0; }
+  th, td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background-color: #eef2f7; color: #0a2a66; }
+  code, .mono { font-family: Consolas, 'Courier New', monospace; background-color: #f3f4f6; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { font-family: Consolas, 'Courier New', monospace; background-color: #f8fafc; border: 1px solid #d1d5db; padding: 12px 14px; font-size: 12px; white-space: pre-wrap; word-wrap: break-word; }
+  .note { background-color: #fff7ed; border-left: 4px solid #ea580c; padding: 10px 14px; margin: 12px 0; }
+  .good { background-color: #f0fdf4; border-left: 4px solid #16a34a; padding: 10px 14px; margin: 12px 0; }
+  ol li, ul li { margin-bottom: 6px; }
+  .subtitle { color: #4b5563; margin-top: 0; }
+</style>
+</head>
+<body>
+
+<h1>Action Assigned Email &mdash; How It Works &amp; How to Add a Proper Template</h1>
+<p class="subtitle">Unichem Inventory Management &middot; Backend email notification guide &middot; 17 December 2026</p>
+
+<h2>1. What happens when you create an action</h2>
+<ol>
+  <li>Angular UI: Material &amp; Batch Register &rarr; Plant &rarr; Raise Action &rarr; Assign Ownership &amp; Action &rarr; Create Action.</li>
+  <li>Frontend calls <code>POST /api/actions</code> only. The backend owns the email.</li>
+  <li>Action is validated and saved. <strong>Only after the transaction commits</strong>, the backend triggers the <strong>Action Assigned</strong> notification (<code>action.assigned</code>).</li>
+  <li>Backend finds the configured rule: latest <strong>active</strong> configuration for <code>action.assigned</code> (by <code>updatedAt DESC</code>). Exactly one email per action.</li>
+  <li>An <strong>Email Outbox</strong> row is created in its own new transaction (status <code>QUEUED</code>) with a valid ID.</li>
+  <li>Message is published to RabbitMQ (<code>inventory.email.exchange</code> / <code>inventory.email.queue</code>) carrying that outbox ID.</li>
+  <li><strong>EmailConsumer</strong> loads the outbox row by ID, marks <code>PROCESSING</code>, sends via JavaMailSender (Microsoft 365 SMTP), marks <code>SENT</code>. Failures use the existing <code>RETRYING</code> &rarr; <code>FAILED</code> mechanism.</li>
+  <li>You can track every step in <strong>Email Notifications &rarr; Email History</strong>.</li>
+</ol>
+
+<div class="note"><strong>Important:</strong> If action creation fails, no email is sent. If the rule is missing/disabled or global email settings are off, the action still saves successfully and a warning is logged.</div>
+
+<h2>2. Dynamic values available in the template</h2>
+<p>These placeholders are filled from the <strong>actual saved action</strong> and its inventory record. Use them in the rule Subject and Body:</p>
+<table>
+  <tr><th style="width:38%">Placeholder</th><th>Meaning / example</th></tr>
+  <tr><td><code>${action.id}</code></td><td>Action ID &mdash; e.g. ACT-0021</td></tr>
+  <tr><td><code>${action.material}</code></td><td>Material name</td></tr>
+  <tr><td><code>${action.materialCode}</code></td><td>Material code</td></tr>
+  <tr><td><code>${action.batch}</code></td><td>Batch number</td></tr>
+  <tr><td><code>${action.plant}</code></td><td>Plant</td></tr>
+  <tr><td><code>${action.value}</code></td><td>Stock value at raise</td></tr>
+  <tr><td><code>${action.exception}</code></td><td>Exception text entered/derived</td></tr>
+  <tr><td><code>${action.actionType}</code></td><td>Action type</td></tr>
+  <tr><td><code>${action.priority}</code></td><td>P1 / P2 / P3</td></tr>
+  <tr><td><code>${action.function}</code> (also <code>${action.functionName}</code>, <code>${action.responsibleFunction}</code>)</td><td>Responsible function, e.g. Stores</td></tr>
+  <tr><td><code>${action.person}</code> (also <code>${action.responsiblePerson}</code>)</td><td>Responsible person, or <strong>Not Assigned</strong> when blank</td></tr>
+  <tr><td><code>${action.actionPlan}</code> (also <code>${action.plan}</code>)</td><td>Action plan text</td></tr>
+  <tr><td><code>${action.targetDate}</code> (also <code>${action.targetCompletionDate}</code>)</td><td>Target completion date (YYYY-MM-DD)</td></tr>
+  <tr><td><code>${action.stage}</code></td><td>Actual persisted stage value, e.g. Prioritized</td></tr>
+  <tr><td><code>${action.stageMessage}</code></td><td><strong>Dynamic stage sentence</strong> &mdash; see Section 3</td></tr>
+  <tr><td><code>${action.remarks}</code></td><td>Remarks / progress</td></tr>
+  <tr><td><code>${action.createdBy}</code></td><td>Created-by username</td></tr>
+  <tr><td><code>${action.createdDate}</code></td><td>Created date/time</td></tr>
+  <tr><td><code>${user.name}</code>, <code>${user.designation}</code>, <code>${user.email}</code></td><td>Signature of the action creator (auto-resolved)</td></tr>
+</table>
+
+<h2>3. Dynamic stage wording (<code>${action.stageMessage}</code>)</h2>
+<p>The backend converts the persisted stage into a proper sentence, so the mail always says which stage the action is in <em>at creation time</em>:</p>
+<table>
+  <tr><th style="width:30%">Persisted stage</th><th>Shown in mail as</th></tr>
+  <tr><td>Prioritized</td><td>Prioritized - awaiting owner assignment</td></tr>
+  <tr><td>Owned</td><td>Owned - responsible person assigned</td></tr>
+  <tr><td>In Action</td><td>In Action - corrective work in progress</td></tr>
+  <tr><td>Escalated</td><td>Escalated - requires immediate attention</td></tr>
+  <tr><td>Closed</td><td>Closed - action completed</td></tr>
+</table>
+<div class="good"><strong>Fallback:</strong> if your rule Body contains no stage placeholder at all, the backend automatically prepends a standard <strong>ACTION ASSIGNED / ACTION DETAILS</strong> block (material, batch, plant, stage sentence, etc.) above your template &mdash; so the details are never missing. If your template already shows the stage, nothing is added twice.</div>
+
+<h2>4. How to add a proper template (step by step)</h2>
+<ol>
+  <li>Open <strong>Email Notifications</strong> module in the application.</li>
+  <li>Open the <strong>Action Assigned</strong> (<code>action.assigned</code>) configuration. Keep only the latest one <strong>Active</strong> (older duplicates can be deactivated &mdash; the system always picks the latest active rule).</li>
+  <li>Confirm <strong>Email Settings = Enabled</strong> and recipients <strong>To/CC/BCC</strong> are correct. Recipients always come from this rule &mdash; nothing is hardcoded in code.</li>
+  <li>Set the <strong>Subject</strong> (dynamic subject recommended):<br><code>Action Assigned &ndash; ${action.material} &ndash; ${action.batch}</code></li>
+  <li>Set the <strong>Body</strong>: paste the HTML template from Section 5 (use the editor&rsquo;s <strong>HTML / source</strong> view if available; if the editor is plain-text only, use the plain-text version in Section 6).</li>
+  <li>Click <strong>Save</strong>, then <strong>Send Test</strong> to verify delivery to the configured recipient.</li>
+  <li>Create a real action from Material &amp; Batch Register and check <strong>Email History</strong>: <code>QUEUED &rarr; PROCESSING &rarr; SENT</code>, then verify the mail in Outlook.</li>
+</ol>
+
+<h2>5. Ready-to-paste Outlook-safe HTML template</h2>
+<p>Copy everything below into the rule <strong>Body</strong> (HTML/source mode). Outlook-safe rules used here: table layout, inline styles only, no external CSS/JavaScript/images.</p>
+<pre>&lt;table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#1f2937;"&gt;
+&lt;tr&gt;&lt;td style="padding:16px 20px;"&gt;
+&lt;p style="font-size:18px;font-weight:bold;color:#0a2a66;margin:0 0 4px 0;"&gt;UNICHEM INVENTORY MANAGEMENT&lt;/p&gt;
+&lt;p style="font-size:16px;font-weight:bold;color:#0a2a66;margin:0 0 16px 0;"&gt;ACTION ASSIGNED&lt;/p&gt;
+&lt;table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;width:35%;"&gt;&lt;strong&gt;Material&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.material}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Material Code&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.materialCode}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Batch&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.batch}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Plant&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.plant}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Value&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.value}&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+&lt;p style="font-size:15px;font-weight:bold;color:#0a2a66;margin:18px 0 8px 0;"&gt;ACTION DETAILS&lt;/p&gt;
+&lt;table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;width:35%;"&gt;&lt;strong&gt;Action ID&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.id}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Exception&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.exception}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Action Type&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.actionType}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Priority&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.priority}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Responsible Function&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.function}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Responsible Person&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.person}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Action Plan&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.actionPlan}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Target Completion Date&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.targetDate}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Stage&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.stageMessage}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Remarks / Progress&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.remarks}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Created By&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.createdBy}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td style="border:1px solid #d1d5db;background-color:#eef2f7;padding:6px 10px;"&gt;&lt;strong&gt;Created Date&lt;/strong&gt;&lt;/td&gt;&lt;td style="border:1px solid #d1d5db;padding:6px 10px;"&gt;${action.createdDate}&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+&lt;p style="margin:18px 0 0 0;"&gt;Best Regards,&lt;br&gt;&lt;strong&gt;${user.name}&lt;/strong&gt;&lt;br&gt;${user.designation}&lt;br&gt;Email: ${user.email}&lt;/p&gt;
+&lt;p style="font-size:18px;font-weight:bold;letter-spacing:1px;color:#0a2a66;margin:10px 0 0 0;"&gt;UNICHEM&lt;/p&gt;
+&lt;p style="margin:0;color:#444;"&gt;Unichem Laboratories Ltd.&lt;/p&gt;
+&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;</pre>
+
+<h2>6. Plain-text version (if Body editor has no HTML mode)</h2>
+<pre>ACTION ASSIGNED
+
+Material: ${action.material}
+Material Code: ${action.materialCode}
+Batch: ${action.batch}
+Plant: ${action.plant}
+Value: ${action.value}
+
+ACTION DETAILS
+Action ID: ${action.id}
+Exception: ${action.exception}
+Action Type: ${action.actionType}
+Priority: ${action.priority}
+Responsible Function: ${action.function}
+Responsible Person: ${action.person}
+Action Plan: ${action.actionPlan}
+Target Completion Date: ${action.targetDate}
+Stage: ${action.stageMessage}
+Remarks / Progress: ${action.remarks}
+Created By: ${action.createdBy}
+Created Date: ${action.createdDate}
+
+Best Regards,
+${user.name}
+${user.designation}
+Email: ${user.email}</pre>
+
+<h2>7. Example of the received mail</h2>
+<pre>Subject: Action Assigned – Montelukast Sodium USP (MNL) – PLMP260005
+
+UNICHEM INVENTORY MANAGEMENT
+ACTION ASSIGNED
+
+Material            Montelukast Sodium USP (MNL)
+Material Code       10001236
+Batch               PLMP260005
+Plant               PITHAMPUR-API
+Value               123456.00
+
+ACTION DETAILS
+Action ID                 ACT-0021
+Exception                 Blocked
+Action Type               Other approved corrective action
+Priority                  P2
+Responsible Function      Stores
+Responsible Person        Not Assigned
+Action Plan               Review stock and initiate corrective action
+Target Completion Date    2026-12-30
+Stage                     Prioritized - awaiting owner assignment
+Remarks / Progress        Under review
+Created By                admin
+Created Date              2026-12-17T...
+
+Best Regards,
+Sojal Gupta
+IT
+Email: sojal.gupta@unichemlabs.com
+UNICHEM</pre>
+
+<h2>8. Troubleshooting checklist</h2>
+<table>
+  <tr><th style="width:35%">Symptom</th><th>Check</th></tr>
+  <tr><td>No Email History row after creating an action</td><td>Email Settings enabled; latest <code>action.assigned</code> rule Active with a To recipient; backend restarted with latest build. Logs should show <code>Selected email notification rule id=…</code>. If only <code>rule not found or disabled</code> appears, activate/fix that rule.</td></tr>
+  <tr><td>Mail arrives but details/stage missing</td><td>Rule Body has no <code>${action.*}</code> lines &mdash; paste the template from Section 5. (Backend fallback block covers this automatically when no stage placeholder exists.)</td></tr>
+  <tr><td>Row stuck in QUEUED</td><td>Only <strong>one</strong> backend instance may consume <code>inventory.email.queue</code>. Stop any stale jar/IDE instance on other ports. Confirm exactly one consumer in RabbitMQ.</td></tr>
+  <tr><td>Row in RETRYING / FAILED</td><td>Open the history row error message (SMTP/recipient issue). Recipients come from the rule &mdash; fix To/CC/BCC there.</td></tr>
+  <tr><td>Duplicate mails for one action</td><td>Multiple active <code>action.assigned</code> rules should not cause duplicates (only the latest is used), but deactivate old rule copies to keep configuration clean.</td></tr>
+  <tr><td>Subject shows only &ldquo;TEST&rdquo;</td><td>That is the current rule subject text. Change it to the dynamic subject in Section 4.</td></tr>
+</table>
+
+<div class="note"><strong>Security:</strong> Passwords, SMTP credentials, JWTs and tokens are never placed in the email, Email History, RabbitMQ message or logs. Recipients are never hardcoded &mdash; they always come from the selected notification rule.</div>
+
+<h2>9. Backend reference (for developers)</h2>
+<ul>
+  <li><code>POST /api/actions</code> &rarr; <code>ActionController</code> &rarr; <code>ActionService.create / createAction / assignOwner</code> (single trigger point, after commit).</li>
+  <li><code>ActionEmailService.triggerAction("action.assigned", ctx)</code> selects the latest active rule via <code>EmailConfigurationRepository.findFirstByActionKeyIgnoreCaseAndActiveTrueOrderByUpdatedAtDescIdDesc</code>.</li>
+  <li><code>EmailService.queueEmail</code> (<code>@Transactional REQUIRES_NEW</code>) persists the outbox, then publishes to RabbitMQ after commit with the persisted outbox ID as correlation ID.</li>
+  <li><code>EmailConsumer</code> (<code>@RabbitListener</code>, auto-started) loads the outbox by ID: <code>QUEUED &rarr; PROCESSING &rarr; SENT</code>, with existing retry handling.</li>
+  <li>Tests: <code>mvn clean test</code> &mdash; 104 tests passing at time of writing.</li>
+</ul>
+
+</body>
+</html>

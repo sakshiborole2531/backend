@@ -1,5 +1,6 @@
 package com.unichem.inventory.domain;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 import lombok.*;
 import java.time.LocalDate;
@@ -32,6 +33,10 @@ public class AppUser {
     @Column(name = "created_at") private OffsetDateTime createdAt = OffsetDateTime.now();
     @Column(name = "created_by") private String createdBy;
     private String theme;
+    /** Stable Active Directory identifier (ObjectGUID/ObjectId) for directory-import matching; set only by directory sync. */
+    @JsonIgnore
+    @Column(name = "ad_object_guid", length = 128)
+    private String adObjectGuid;
 
     @ElementCollection(fetch = FetchType.EAGER)
     @CollectionTable(name = "user_scope_bu", joinColumns = @JoinColumn(name = "user_id"))

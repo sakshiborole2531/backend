@@ -69,6 +69,10 @@ app:
     # 256-bit secret, base64. Override in every real environment: APP_JWT_SECRET
     secret: ${APP_JWT_SECRET:dW5pY2hlbS1pbnZlbnRvcnktZGV2LXNlY3JldC1jaGFuZ2UtbWUtMjU2Yml0cyE=}
     ttl-minutes: ${APP_JWT_TTL:480}
+  directory:
+    # Base64 32-byte AES key or passphrase for encrypting the LDAP bind password at rest.
+    # Set DIRECTORY_ENCRYPTION_KEY in every real environment.
+    encryption-key: ${DIRECTORY_ENCRYPTION_KEY:}
   cors:
     allowed-origins: ${APP_CORS_ORIGINS:http://localhost:4200,http://10.1.19.117:8081,http://10.1.19.117:8085,http://ims.unichemlabs.com:8085,https://ims.unichemlabs.com:8085}
   auto-import:

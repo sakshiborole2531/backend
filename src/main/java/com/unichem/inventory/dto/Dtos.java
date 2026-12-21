@@ -1,6 +1,7 @@
 package com.unichem.inventory.dto;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.*;
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -35,7 +36,7 @@ public final class Dtos {
             LocalDate receiptDate, LocalDate lyingSince, LocalDate mfgDate, LocalDate expiryDate, String dateType,
             LocalDate lastIssueDate, String blockReason, String remarks) {}
 
-    /** Data Entry & Quality — backend-driven summary, exception list and approval log. */
+    /** Data Entry & Quality â€” backend-driven summary, exception list and approval log. */
     /** `id` is the exception id; `inventoryId` is kept so the existing Fix action still opens the record. */
     public record DataIssueDto(long id, long inventoryId, Long exceptionId, String code, String batch, String plant,
                                String issue, String source, boolean approved, String exceptionType, String status,
@@ -1776,4 +1777,63 @@ public final class Dtos {
             this(bu, plant, department, category, stockStatus, priority, owner, status, null, null, null, null, escalationStatus, overdue, q, materialCode, batch, material, page, size, sortBy, sortDirection);
         }
     }
+
+    // ---------- Directory Integration DTOs ----------
+    // Frontend compatibility: the Angular UI sends/expects domain, ldapServer and authentication
+    // (hence @JsonAlias on input and duplicate @JsonProperty getters on output), while the
+    // canonical backend names are domainOrTenant, ldapServerEndpoint and authenticationType.
+    /** bindPassword is write-only: blank/null on update keeps the stored credential. Never returned. */
+    public record DirectoryConfigRequest(String directoryType,
+                                         @JsonAlias("domain") String domainOrTenant,
+                                         @JsonAlias("ldapServer") String ldapServerEndpoint,
+                                         String baseDn, String groupFilter, String defaultRole,
+                                         @JsonAlias("authentication") String authenticationType,
+                                         String bindUsername, String bindPassword, Boolean allowRegisteredUsersOnly,
+                                         Boolean enabled) {}
+
+    public record DirectoryConfigResponse(Long id, String directoryType, String domainOrTenant, String ldapServerEndpoint,
+                                          String baseDn, String groupFilter, String defaultRole, String authenticationType,
+                                          String bindUsername, boolean passwordConfigured, Boolean allowRegisteredUsersOnly,
+                                          Boolean enabled, java.time.OffsetDateTime createdAt, java.time.OffsetDateTime updatedAt,
+                                          String createdBy, String updatedBy) {
+        @JsonProperty("domain") public String domain() { return domainOrTenant; }
+        @JsonProperty("ldapServer") public String ldapServer() { return ldapServerEndpoint; }
+        @JsonProperty("authentication") public String authentication() { return authenticationType; }
+    }
+
+    public record DirectoryTestResponse(boolean success, String message, String errorType) {
+        public DirectoryTestResponse(boolean success, String message) {
+            this(success, message, null);
+        }
+        @JsonProperty("ok") public boolean ok() { return success; }
+    }
+
+    public record DirectoryImportResponse(String status, String fileName, int totalRecords, int created, int updated,
+                                          int skipped, int deactivated, int failed, String message) {
+        @JsonProperty("file") public String file() { return fileName; }
+        @JsonProperty("usersCreated") public int usersCreated() { return created; }
+        @JsonProperty("usersUpdated") public int usersUpdated() { return updated; }
+        @JsonProperty("usersSkipped") public int usersSkipped() { return skipped; }
+        @JsonProperty("usersDeactivated") public int usersDeactivated() { return deactivated; }
+        @JsonProperty("invalidRecords") public int invalidRecords() { return failed; }
+        @JsonProperty("errorDetails") public String errorDetails() { return failed > 0 ? message : null; }
+    }
+
+    public record DirectorySyncHistoryResponse(Long id, String fileName, String fileHash, Long fileSize, String trigger,
+                                               java.time.OffsetDateTime startedAt, java.time.OffsetDateTime completedAt,
+                                               int totalRecords, int createdCount, int updatedCount, int skippedCount,
+                                               int deactivatedCount, int failedCount, String status, String message,
+                                               String createdBy) {
+        @JsonProperty("importedAt") public java.time.OffsetDateTime importedAt() { return startedAt; }
+        @JsonProperty("totalUsers") public int totalUsers() { return totalRecords; }
+        @JsonProperty("usersCreated") public int usersCreated() { return createdCount; }
+        @JsonProperty("usersUpdated") public int usersUpdated() { return updatedCount; }
+        @JsonProperty("usersSkipped") public int usersSkipped() { return skippedCount; }
+        @JsonProperty("usersDeactivated") public int usersDeactivated() { return deactivatedCount; }
+        @JsonProperty("usersFailed") public int usersFailed() { return failedCount; }
+    }
+
+    public record DirectoryHistoryPageResponse(List<DirectorySyncHistoryResponse> entries, long totalElements,
+                                               int page, int size, int totalPages) {}
 }
+
