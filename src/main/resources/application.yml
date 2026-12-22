@@ -1,5 +1,5 @@
 server:
-  port: 8087
+  port: 8080
   servlet:
     context-path: /
     encoding:
@@ -9,18 +9,18 @@ server:
 spring:
   application:
 #    production DB  ----------
-#    name: unichem-inventory
-#  datasource:
-#    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory}
-#    username: ${DB_USER_Inventory:postgres}
-#    password: ${DB_PASSWORD_Inventory:postgres}
+    name: unichem-inventory
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory}
+    username: ${DB_USER_Inventory:postgres}
+    password: ${DB_PASSWORD_Inventory:postgres}
 
 #  ----- below is Local DB ----
-  name: unichem_inventory_test
-  datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory_test}
-    username: postgres
-    password: postgres
+#  name: unichem_inventory_test
+#  datasource:
+#    url: ${DB_URL:jdbc:postgresql://localhost:5432/unichem_inventory_test}
+#    username: postgres
+#    password: postgres
   jpa:
     hibernate:
       ddl-auto: validate
@@ -73,6 +73,12 @@ app:
     # Base64 32-byte AES key or passphrase for encrypting the LDAP bind password at rest.
     # Set DIRECTORY_ENCRYPTION_KEY in every real environment.
     encryption-key: ${DIRECTORY_ENCRYPTION_KEY:}
+    # Scheduled AD -> application user synchronisation (reuses the AD CSV import pipeline).
+    # Runs only when the directory configuration is enabled and bind credentials are saved.
+    sync:
+      enabled: ${DIRECTORY_SYNC_ENABLED:true}
+      cron: "${DIRECTORY_SYNC_CRON:0 0 2 * * *}"
+      deactivate-missing: ${DIRECTORY_SYNC_DEACTIVATE_MISSING:false}
   cors:
     allowed-origins: ${APP_CORS_ORIGINS:http://localhost:4200,http://10.1.19.117:8081,http://10.1.19.117:8085,http://ims.unichemlabs.com:8085,https://ims.unichemlabs.com:8085}
   auto-import:

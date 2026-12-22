@@ -23,8 +23,18 @@ import org.springframework.web.multipart.MultipartFile;
 
 import javax.naming.Context;
 import javax.naming.NamingEnumeration;
+import javax.naming.NamingException;
+import javax.naming.PartialResultException;
+import javax.naming.directory.Attribute;
+import javax.naming.directory.Attributes;
 import javax.naming.directory.InitialDirContext;
 import javax.naming.directory.SearchControls;
+import javax.naming.directory.SearchResult;
+import javax.naming.ldap.Control;
+import javax.naming.ldap.InitialLdapContext;
+import javax.naming.ldap.LdapContext;
+import javax.naming.ldap.PagedResultsControl;
+import javax.naming.ldap.PagedResultsResponseControl;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
@@ -45,6 +55,7 @@ public class DirectoryIntegrationService {
             "text/csv", "application/csv", "text/comma-separated-values",
             "text/plain", "application/vnd.ms-excel", "application/octet-stream");
     private static final String TRIGGER_MANUAL = "Manual";
+    private static final String TRIGGER_SCHEDULED = "Scheduled";
 
     private static final Map<String, Set<String>> HEADER_ALIASES = Map.ofEntries(
             Map.entry("upn", Set.of("userprincipalname", "upn", "userprincipal", "principalname")),
@@ -240,20 +251,6 @@ public class DirectoryIntegrationService {
         String hash = sha256Hex(bytes);
         log.info("AD import started: fileName={}, sha256={}, size={}", fileName, hash, bytes.length);
 
-        if (syncHistory.existsByFileHashAndStatus(hash, "IMPORTED")) {
-            int prevTotal = syncHistory.findFirstByFileHashAndStatusOrderByStartedAtDescIdDesc(hash, "IMPORTED")
-                    .map(h -> h.getTotalRecords() == null ? 0 : h.getTotalRecords()).orElse(0);
-            DirectorySyncHistory skipped = newHistory(fileName, hash, (long) bytes.length);
-            skipped.setStatus("SKIPPED");
-            skipped.setMessage("File version already imported");
-            skipped.setTotalRecords(prevTotal);
-            skipped.setCompletedAt(OffsetDateTime.now());
-            syncHistory.save(skipped);
-            log.info("AD import skipped (already imported): fileName={}, sha256={}", fileName, hash);
-            audit.log("AD directory import skipped", fileName + ": File version already imported", "directory-import", fileName, null);
-            return new DirectoryImportResponse("SKIPPED", fileName, prevTotal, 0, 0, 0, 0, 0, "File version already imported");
-        }
-
         List<List<String>> rows;
         try {
             rows = AdCsvParser.parse(bytes);
@@ -267,6 +264,30 @@ public class DirectoryIntegrationService {
                     "Missing required CSV headers: expected at least one of ObjectGUID/ObjectId, UserPrincipalName, SamAccountName, Email");
         }
 
+        return processRows(fileName, hash, bytes.length, rows, cols, deactivateMissing, TRIGGER_MANUAL);
+    }
+
+    /**
+     * Shared create/update pipeline for CSV uploads and scheduled LDAP synchronisation:
+     * matches by AD GUID/UPN/SAM/email, creates users through {@link UserService},
+     * updates existing users without overwriting roles, optionally deactivates missing users.
+     */
+    private DirectoryImportResponse processRows(String fileName, String hash, long size, List<List<String>> rows,
+                                                Map<String, Integer> cols, boolean deactivateMissing, String trigger) {
+        if (syncHistory.existsByFileHashAndStatus(hash, "IMPORTED")) {
+            int prevTotal = syncHistory.findFirstByFileHashAndStatusOrderByStartedAtDescIdDesc(hash, "IMPORTED")
+                    .map(h -> h.getTotalRecords() == null ? 0 : h.getTotalRecords()).orElse(0);
+            DirectorySyncHistory skipped = newHistory(fileName, hash, size, trigger);
+            skipped.setStatus("SKIPPED");
+            skipped.setMessage("File version already imported");
+            skipped.setTotalRecords(prevTotal);
+            skipped.setCompletedAt(OffsetDateTime.now());
+            syncHistory.save(skipped);
+            log.info("AD import skipped (already imported): fileName={}, sha256={}", fileName, hash);
+            audit.log("AD directory import skipped", fileName + ": File version already imported", "directory-import", fileName, null);
+            return new DirectoryImportResponse("SKIPPED", fileName, prevTotal, 0, 0, 0, 0, 0, "File version already imported");
+        }
+
         DirectoryConfiguration cfg = configurations.findFirstByOrderByIdAsc().orElse(null);
         String groupFilter = cfg == null ? null : trim(cfg.getGroupFilter());
         boolean allowRegisteredOnly = cfg != null && Boolean.TRUE.equals(cfg.getAllowRegisteredUsersOnly());
@@ -278,7 +299,7 @@ public class DirectoryIntegrationService {
             defaultRoleError = e.getMessage();
         }
 
-        DirectorySyncHistory history = newHistory(fileName, hash, (long) bytes.length);
+        DirectorySyncHistory history = newHistory(fileName, hash, size, trigger);
         history.setStatus("PROCESSING");
         history = syncHistory.save(history);
 
@@ -420,6 +441,206 @@ public class DirectoryIntegrationService {
                 allFailed ? message : "AD users imported successfully");
     }
 
+    // ------------------------------------------------------------ scheduled LDAP sync
+
+    /**
+     * Reads users directly from Active Directory over LDAP(S) and feeds them through the
+     * same create/update pipeline as CSV imports. Called by the scheduled sync job.
+     * Requires an enabled directory configuration with saved bind credentials.
+     */
+    public DirectoryImportResponse syncFromLdap(boolean deactivateMissing) {
+        DirectoryConfiguration cfg = configurations.findFirstByOrderByIdAsc().orElse(null);
+        if (cfg == null) {
+            log.info("AD directory sync skipped: directory not configured");
+            return new DirectoryImportResponse("SKIPPED", "LDAP sync", 0, 0, 0, 0, 0, 0, "Directory not configured");
+        }
+        if (!"LDAP".equalsIgnoreCase(str(cfg.getDirectoryType()))) {
+            log.info("AD directory sync skipped: directoryType={} is not LDAP", cfg.getDirectoryType());
+            return new DirectoryImportResponse("SKIPPED", "LDAP sync", 0, 0, 0, 0, 0, 0, "Directory type is not LDAP");
+        }
+        if (!Boolean.TRUE.equals(cfg.getEnabled())) {
+            log.info("AD directory sync skipped: directory integration is disabled");
+            return new DirectoryImportResponse("SKIPPED", "LDAP sync", 0, 0, 0, 0, 0, 0, "Directory integration is disabled");
+        }
+        String endpoint = str(cfg.getLdapServerEndpoint());
+        String baseDn = str(cfg.getBaseDn());
+        if (endpoint.isBlank() || baseDn.isBlank()) {
+            log.info("AD directory sync skipped: endpoint or Base DN missing");
+            return new DirectoryImportResponse("SKIPPED", "LDAP sync", 0, 0, 0, 0, 0, 0, "LDAP configuration incomplete: endpoint and Base DN are required");
+        }
+
+        List<List<String>> rows;
+        try {
+            rows = fetchLdapUsers(cfg);
+        } catch (Exception e) {
+            String errorType = classifyLdapError(e);
+            log.warn("AD directory sync failed: endpoint={}, baseDn={}, errorType={}, exceptionType={}, rootCause={}",
+                    endpoint, baseDn, errorType, e.getClass().getSimpleName(), rootCauseMessage(e));
+            DirectorySyncHistory history = newHistory("LDAP sync",
+                    sha256Hex((endpoint + "|" + rootCauseMessage(e)).getBytes(StandardCharsets.UTF_8)), null, TRIGGER_SCHEDULED);
+            history.setStatus("FAILED");
+            history.setMessage("LDAP sync failed: " + userMessageForLdapError(errorType, rootCauseMessage(e)));
+            history.setFailedCount(1);
+            history.setCompletedAt(OffsetDateTime.now());
+            syncHistory.save(history);
+            audit.log("AD directory sync failed", "endpoint=" + endpoint + ", errorType=" + errorType, "directory-sync", endpoint, null);
+            return new DirectoryImportResponse("FAILED", "LDAP sync", 0, 0, 0, 0, 0, 1, history.getMessage());
+        }
+
+        byte[] csv = toCsvBytes(rows);
+        String hash = sha256Hex(csv);
+        Map<String, Integer> cols = headerIndex(rows.get(0));
+        log.info("AD directory sync fetched users from LDAP: endpoint={}, records={}", endpoint, rows.size() - 1);
+        return processRows("LDAP sync", hash, csv.length, rows, cols, deactivateMissing, TRIGGER_SCHEDULED);
+    }
+
+    /** Searches AD for user objects, paging through results; returns rows with the same headers as an AD CSV export. */
+    private List<List<String>> fetchLdapUsers(DirectoryConfiguration cfg) throws Exception {
+        String endpoint = normalizeEndpoint(str(cfg.getLdapServerEndpoint()));
+        String baseDn = str(cfg.getBaseDn());
+        String bindUser = str(cfg.getBindUsername());
+        if (bindUser.isBlank()) {
+            throw new javax.naming.AuthenticationException("LDAP bind username is not configured");
+        }
+        String bindPassword = encryption.decrypt(cfg.getEncryptedBindPassword());
+        if (bindPassword == null || bindPassword.isBlank()) {
+            throw new javax.naming.AuthenticationException("LDAP bind password is not configured");
+        }
+
+        Hashtable<String, String> env = new Hashtable<>();
+        env.put(Context.INITIAL_CONTEXT_FACTORY, "com.sun.jndi.ldap.LdapCtxFactory");
+        env.put(Context.PROVIDER_URL, endpoint);
+        env.put(Context.SECURITY_AUTHENTICATION, "simple");
+        env.put(Context.SECURITY_PRINCIPAL, bindUser);
+        env.put(Context.SECURITY_CREDENTIALS, bindPassword);
+        env.put("com.sun.jndi.ldap.connect.timeout", "10000");
+        env.put("com.sun.jndi.ldap.read.timeout", "120000");
+        env.put(Context.REFERRAL, "ignore");
+        // objectGUID/objectSid are binary in AD; without this JNDI returns garbled strings.
+        env.put("java.naming.ldap.attributes.binary", "objectGUID objectSid");
+
+        List<List<String>> rows = new ArrayList<>();
+        rows.add(List.of("ObjectGUID", "UserPrincipalName", "SamAccountName", "DisplayName", "Email",
+                "Enabled", "Department", "Title", "DistinguishedName", "MemberOf", "GivenName", "Surname"));
+
+        LdapContext ctx = new InitialLdapContext(env, null);
+        try {
+            SearchControls controls = new SearchControls();
+            controls.setSearchScope(SearchControls.SUBTREE_SCOPE);
+            controls.setReturningAttributes(new String[]{"objectGUID", "userPrincipalName", "sAMAccountName",
+                    "displayName", "mail", "userAccountControl", "department", "title",
+                    "distinguishedName", "memberOf", "givenName", "sn"});
+            controls.setCountLimit(0);
+            ctx.setRequestControls(new Control[]{new PagedResultsControl(500, Control.CRITICAL)});
+            byte[] cookie;
+            do {
+                NamingEnumeration<SearchResult> results = ctx.search(baseDn, "(&(objectCategory=person)(objectClass=user))", controls);
+                try {
+                    while (true) {
+                        try {
+                            if (!results.hasMore()) break;
+                            SearchResult sr = results.next();
+                            Attributes attrs = sr.getAttributes();
+                            String guid = guidValue(attrs);
+                            String upn = attributeValue(attrs, "userPrincipalName");
+                            String sam = attributeValue(attrs, "sAMAccountName");
+                            String email = attributeValue(attrs, "mail");
+                            if (guid.isBlank() && upn.isBlank() && sam.isBlank() && email.isBlank()) continue;
+                            rows.add(Arrays.asList(guid, upn, sam,
+                                    attributeValue(attrs, "displayName"), email, enabledValue(attrs),
+                                    attributeValue(attrs, "department"), attributeValue(attrs, "title"),
+                                    attributeValue(attrs, "distinguishedName"), memberOfValue(attrs),
+                                    attributeValue(attrs, "givenName"), attributeValue(attrs, "sn")));
+                        } catch (PartialResultException pre) {
+                            break; // AD referral leftovers when referrals are ignored
+                        }
+                    }
+                } finally {
+                    results.close();
+                }
+                cookie = pagedCookie(ctx);
+                ctx.setRequestControls(new Control[]{new PagedResultsControl(500, cookie, Control.CRITICAL)});
+            } while (cookie != null && cookie.length > 0);
+        } finally {
+            try { ctx.close(); } catch (Exception ignored) { }
+        }
+        return rows;
+    }
+
+    private static String attributeValue(Attributes attrs, String name) throws NamingException {
+        Attribute a = attrs.get(name);
+        if (a == null || a.size() == 0) return "";
+        Object v = a.get();
+        return v == null ? "" : String.valueOf(v).trim();
+    }
+
+    private static String memberOfValue(Attributes attrs) throws NamingException {
+        Attribute a = attrs.get("memberOf");
+        if (a == null || a.size() == 0) return "";
+        List<String> groups = new ArrayList<>();
+        NamingEnumeration<?> values = a.getAll();
+        while (values.hasMore()) {
+            Object v = values.next();
+            if (v != null) groups.add(String.valueOf(v));
+        }
+        return String.join(";", groups);
+    }
+
+    private static String enabledValue(Attributes attrs) throws NamingException {
+        Attribute a = attrs.get("userAccountControl");
+        if (a == null || a.size() == 0) return "True";
+        try {
+            long uac = Long.parseLong(String.valueOf(a.get()).replaceAll("[^0-9-]", ""));
+            return (uac & 2L) == 0 ? "True" : "False"; // ACCOUNTDISABLE = bit 2
+        } catch (Exception e) {
+            return "True";
+        }
+    }
+
+    static String guidValue(Attributes attrs) throws NamingException {
+        Attribute a = attrs.get("objectGUID");
+        if (a == null || a.size() == 0) return "";
+        Object v = a.get();
+        if (!(v instanceof byte[] b)) return v == null ? "" : String.valueOf(v).trim();
+        if (b.length != 16) {
+            StringBuilder hex = new StringBuilder();
+            for (byte x : b) hex.append(String.format("%02x", x));
+            return hex.toString();
+        }
+        // AD stores the GUID mixed-endian: first three fields are little-endian.
+        return String.format("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9],
+                b[10], b[11], b[12], b[13], b[14], b[15]);
+    }
+
+    private static byte[] pagedCookie(LdapContext ctx) throws NamingException {
+        Control[] controls = ctx.getResponseControls();
+        if (controls == null) return null;
+        for (Control c : controls) {
+            if (c instanceof PagedResultsResponseControl paged) {
+                return paged.getCookie();
+            }
+        }
+        return null;
+    }
+
+    static String csvEscape(String value) {
+        if (value == null) return "";
+        boolean quote = value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r");
+        String escaped = value.replace("\"", "\"\"");
+        return quote ? "\"" + escaped + "\"" : escaped;
+    }
+
+    static byte[] toCsvBytes(List<List<String>> rows) {
+        StringBuilder sb = new StringBuilder();
+        for (List<String> row : rows) {
+            List<String> cells = new ArrayList<>(row.size());
+            for (String cell : row) cells.add(csvEscape(cell));
+            sb.append(String.join(",", cells)).append("\r\n");
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
     public List<DirectorySyncHistoryResponse> getHistory() {
         return syncHistory.findTop100ByOrderByStartedAtDescIdDesc().stream().map(this::toHistoryResponse).toList();
     }
@@ -474,7 +695,7 @@ public class DirectoryIntegrationService {
     // ------------------------------------------------------------ helpers
 
     private DirectoryImportResponse failImport(String fileName, String hash, long size, int total, String message) {
-        DirectorySyncHistory h = newHistory(fileName, hash, size);
+        DirectorySyncHistory h = newHistory(fileName, hash, size, TRIGGER_MANUAL);
         h.setStatus("FAILED");
         h.setMessage(message);
         h.setTotalRecords(total);
@@ -486,12 +707,12 @@ public class DirectoryIntegrationService {
         return new DirectoryImportResponse("FAILED", fileName, total, 0, 0, 0, 0, 1, message);
     }
 
-    private DirectorySyncHistory newHistory(String fileName, String hash, Long size) {
+    private DirectorySyncHistory newHistory(String fileName, String hash, Long size, String trigger) {
         DirectorySyncHistory h = new DirectorySyncHistory();
         h.setFileName(fileName);
         h.setFileHash(hash);
         h.setFileSize(size);
-        h.setTrigger(TRIGGER_MANUAL);
+        h.setTrigger(trigger);
         h.setStartedAt(OffsetDateTime.now());
         h.setCreatedBy(currentUsername());
         return h;

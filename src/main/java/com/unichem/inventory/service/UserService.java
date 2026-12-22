@@ -69,7 +69,9 @@ public class UserService {
         u.setUsername(r.username().trim());
         String pw = r.password() == null || r.password().isBlank() ? tempPassword() : r.password();
         auth.checkPassword(pw);
-        u.setPasswordHash(encoder.encode(pw)); u.setMustChange(true); u.setCreatedBy(current.require().getName());
+        u.setPasswordHash(encoder.encode(pw)); u.setMustChange(true);
+        // Scheduled jobs (e.g. AD sync) run without a signed-in user; attribute those to "system".
+        u.setCreatedBy(current.username().flatMap(users::findByUsernameIgnoreCase).map(AppUser::getName).orElse("system"));
         applyFields(u, r, List.of());
         users.save(u);
         audit.log("User created", u.getUsername() + " · " + u.getRoleCode() + (r.reason() != null ? " · reason: " + r.reason() : ""), "user", u.getUsername(), null);

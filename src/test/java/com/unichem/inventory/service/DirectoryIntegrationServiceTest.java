@@ -311,4 +311,65 @@ class DirectoryIntegrationServiceTest {
         String msg = service.userMessageForLdapError("CERTIFICATE_NOT_TRUSTED", "PKIX");
         assertThat(msg).contains("certificate");
     }
+
+    // ------------------------------------------------------------ scheduled LDAP sync
+
+    @Test
+    void syncSkipsWhenDirectoryNotConfigured() {
+        when(configurations.findFirstByOrderByIdAsc()).thenReturn(Optional.empty());
+
+        var result = service.syncFromLdap(false);
+
+        assertThat(result.status()).isEqualTo("SKIPPED");
+        assertThat(result.message()).isEqualTo("Directory not configured");
+        verify(syncHistory, never()).save(any());
+    }
+
+    @Test
+    void syncSkipsWhenIntegrationDisabled() {
+        DirectoryConfiguration cfg = config(null, false);
+        cfg.setEnabled(false);
+        when(configurations.findFirstByOrderByIdAsc()).thenReturn(Optional.of(cfg));
+
+        var result = service.syncFromLdap(false);
+
+        assertThat(result.status()).isEqualTo("SKIPPED");
+        assertThat(result.message()).isEqualTo("Directory integration is disabled");
+        verify(syncHistory, never()).save(any());
+    }
+
+    @Test
+    void syncRecordsFailedHistoryWhenBindUsernameMissing() {
+        DirectoryConfiguration cfg = config(null, false);
+        cfg.setBindUsername("");
+        when(configurations.findFirstByOrderByIdAsc()).thenReturn(Optional.of(cfg));
+
+        var result = service.syncFromLdap(false);
+
+        assertThat(result.status()).isEqualTo("FAILED");
+        assertThat(result.message()).contains("LDAP sync failed");
+        ArgumentCaptor<DirectorySyncHistory> cap = ArgumentCaptor.forClass(DirectorySyncHistory.class);
+        verify(syncHistory).save(cap.capture());
+        assertThat(cap.getValue().getStatus()).isEqualTo("FAILED");
+        assertThat(cap.getValue().getTrigger()).isEqualTo("Scheduled");
+        assertThat(cap.getValue().getMessage()).doesNotContain("Mumbai");
+    }
+
+    @Test
+    void csvEscapeQuotesDelimitersAndQuotes() {
+        assertThat(DirectoryIntegrationService.csvEscape("plain")).isEqualTo("plain");
+        assertThat(DirectoryIntegrationService.csvEscape("Doe, John")).isEqualTo("\"Doe, John\"");
+        assertThat(DirectoryIntegrationService.csvEscape("say \"hi\"")).isEqualTo("\"say \"\"hi\"\"\"");
+        assertThat(DirectoryIntegrationService.csvEscape(null)).isEmpty();
+    }
+
+    @Test
+    void guidValueFormatsAdBinaryGuid() throws Exception {
+        byte[] raw = new byte[16];
+        for (int i = 0; i < raw.length; i++) raw[i] = (byte) (i + 1);
+        var attrs = new javax.naming.directory.BasicAttributes();
+        attrs.put("objectGUID", raw);
+
+        assertThat(DirectoryIntegrationService.guidValue(attrs)).isEqualTo("04030201-0605-0807-090a-0b0c0d0e0f10");
+    }
 }
