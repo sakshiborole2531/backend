@@ -1,0 +1,329 @@
+[
+ {
+  "name": "Platform Super Admin",
+  "description": "Full platform administration",
+  "scope": "all",
+  "permissions": [
+   "app.create",
+   "app.design",
+   "wf.design",
+   "app.publish",
+   "val.edit",
+   "change.manage",
+   "record.create",
+   "record.view",
+   "audit.view",
+   "master.edit",
+   "user.manage",
+   "integ.manage",
+   "repo.manage",
+   "notify.manage",
+   "admin.config",
+   "export"
+  ]
+ },
+ {
+  "name": "Platform Admin",
+  "description": "Platform configuration",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "master.edit",
+   "user.manage",
+   "integ.manage",
+   "notify.manage",
+   "admin.config",
+   "repo.manage",
+   "export"
+  ]
+ },
+ {
+  "name": "Application Owner",
+  "description": "Application ownership",
+  "scope": "all",
+  "permissions": [
+   "app.create",
+   "app.design",
+   "wf.design",
+   "app.publish",
+   "val.edit",
+   "change.manage",
+   "record.create",
+   "record.view",
+   "audit.view",
+   "repo.manage",
+   "notify.manage",
+   "export"
+  ]
+ },
+ {
+  "name": "Application Developer",
+  "description": "Application development",
+  "scope": "all",
+  "permissions": [
+   "app.create",
+   "app.design",
+   "wf.design",
+   "app.publish",
+   "val.edit",
+   "integ.manage",
+   "repo.manage",
+   "record.view",
+   "record.create",
+   "change.manage"
+  ]
+ },
+ {
+  "name": "Application Designer",
+  "description": "Forms and UI design",
+  "scope": "all",
+  "permissions": [
+   "app.design",
+   "record.view",
+   "repo.manage"
+  ]
+ },
+ {
+  "name": "Workflow Designer",
+  "description": "Workflow configuration",
+  "scope": "all",
+  "permissions": [
+   "wf.design",
+   "notify.manage",
+   "record.view"
+  ]
+ },
+ {
+  "name": "QA Reviewer",
+  "description": "Compliance review",
+  "scope": "all",
+  "permissions": [
+   "val.review",
+   "val.edit",
+   "record.view",
+   "record.create",
+   "audit.view",
+   "change.manage",
+   "export"
+  ]
+ },
+ {
+  "name": "QA Approver",
+  "description": "Validation and release approval",
+  "scope": "all",
+  "permissions": [
+   "val.approve",
+   "val.review",
+   "app.publish",
+   "record.view",
+   "record.create",
+   "audit.view",
+   "change.manage",
+   "export"
+  ]
+ },
+ {
+  "name": "Department Head",
+  "description": "Department approvals",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "record.create",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "End User",
+  "description": "Application transactions",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view"
+  ]
+ },
+ {
+  "name": "Auditor",
+  "description": "Read-only audit access",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "IT Manager",
+  "description": "IT risk review of access requests",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "record.create",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Managing Director",
+  "description": "MD and CEO approval of high-risk requests",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Head Compliance Officer",
+  "description": "Risk and compliance approval",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "record.create",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Corporate IT Head",
+  "description": "Final review and implementation by Corporate IT",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "record.create",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Plant Planner",
+  "description": "Plans and schedules production for the assigned plant",
+  "scope": "plant",
+  "permissions": [
+   "record.create",
+   "record.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Plant Head",
+  "description": "Approves production schedules of the assigned plant",
+  "scope": "plant",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Corporate Planning Head",
+  "description": "All-plant planning and large-volume schedule approval",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Production Manager",
+  "description": "Production tracking and schedule confirmation",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Location Head",
+  "description": "Site head approval of SAP authorizations",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Head QA/CQA",
+  "description": "Quality head approval of SAP authorizations",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Chief Internal Auditor",
+  "description": "Internal audit approval of SAP authorizations",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "SAP Basis Team",
+  "description": "Sets up SAP user IDs and T-codes as approved",
+  "scope": "all",
+  "permissions": [
+   "record.view",
+   "record.create",
+   "audit.view"
+  ]
+ },
+ {
+  "name": "PMO Lead",
+  "description": "Approves projects and CAPA, manages every project",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Project Manager",
+  "description": "Starts projects and manages the plan of own projects",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Project Team Member",
+  "description": "Works on assigned tasks, sees only projects of the own team",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view"
+  ]
+ },
+ {
+  "name": "Calibration Engineer",
+  "description": "Owns the instrument list, templates and master schedule, checks calibrations",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view",
+   "audit.view",
+   "export"
+  ]
+ },
+ {
+  "name": "Calibration Technician",
+  "description": "Performs calibrations and records the readings",
+  "scope": "all",
+  "permissions": [
+   "record.create",
+   "record.view"
+  ]
+ }
+]

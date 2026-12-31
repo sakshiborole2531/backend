@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="com.gxp.appstudio.ApplicationWiringTest" time="0.039" tests="4" errors="0" skipped="4" failures="0" flakes="0">
+  <properties/>
+  <testcase name="apiIsClosedWithoutSignIn" classname="com.gxp.appstudio.ApplicationWiringTest" time="0.0">
+    <skipped message="Environment variable [APPSTUDIO_TEST] does not exist"/>
+  </testcase>
+  <testcase name="healthIsOpenAndPagesHaveAContentPolicy" classname="com.gxp.appstudio.ApplicationWiringTest" time="0.0">
+    <skipped message="Environment variable [APPSTUDIO_TEST] does not exist"/>
+  </testcase>
+  <testcase name="sampleUserSignsInAndReadsApplications" classname="com.gxp.appstudio.ApplicationWiringTest" time="0.0">
+    <skipped message="Environment variable [APPSTUDIO_TEST] does not exist"/>
+  </testcase>
+  <testcase name="wrongPasswordHasTheErrorFormatOfTheApi" classname="com.gxp.appstudio.ApplicationWiringTest" time="0.0">
+    <skipped message="Environment variable [APPSTUDIO_TEST] does not exist"/>
+  </testcase>
+</testsuite>

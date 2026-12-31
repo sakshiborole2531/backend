@@ -1,0 +1,53 @@
+# All values that differ between environments come from environment variables. No secret has a default.
+spring:
+  application:
+    name: gxp-appstudio
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/GxP_db}
+    username: postgres
+    password: postgres
+    hikari:
+      schema: appstudio
+      maximum-pool-size: ${APPSTUDIO_DB_POOL:10}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate          # the application never changes the schema
+    properties:
+      hibernate.default_schema: appstudio
+      hibernate.jdbc.time_zone: UTC
+  mvc:
+    format:
+      date: iso
+  servlet:
+    multipart:
+      max-file-size: ${APPSTUDIO_MAX_FILE_MB:25}MB
+      max-request-size: ${APPSTUDIO_MAX_FILE_MB:25}MB
+  web:
+    resources:
+      static-locations: ${APPSTUDIO_WEB_DIR:classpath:/static/}   # the built Angular files, for example file:/opt/appstudio/web/
+server:
+  port: 8095
+  forward-headers-strategy: ${APPSTUDIO_FORWARD_HEADERS:none}      # set to native only behind a trusted proxy
+  tomcat:
+    max-http-form-post-size: 2MB
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+appstudio:
+  jwt-secret: "WnhPALhMdML2oLVm6S+F3oitCoej08R6b+KhRPbkh6i7f65NMmU1aHIByiyLhofn"
+  time-zone: ${APPSTUDIO_TIME_ZONE:Asia/Kolkata}
+  session-minutes: 30
+  password-minimum: 8
+  password-days: 90
+  lock-after: 3
+  remind-hours: 12
+  escalate-to: Application Owner
+  max-file-mb: ${APPSTUDIO_MAX_FILE_MB:25}
+
+# First admin user (local setup only)
+APPSTUDIO_ADMIN_USER: admin
+APPSTUDIO_ADMIN_NAME: "System Administrator"
+APPSTUDIO_ADMIN_PASSWORD: "Studio#Local2026"
